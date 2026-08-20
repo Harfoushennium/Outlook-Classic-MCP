@@ -25,7 +25,7 @@ All tools are prefixed `outlook_`. Memorize the categories; consult `references/
 
 | Category       | Tools |
 | -------------- | ----- |
-| Mail           | `list_mails`, `search_mails`, `get_mail`, `send_mail`, `reply_mail`, `forward_mail`, `move_mail`, `delete_mail`, `mark_mail`, `save_attachments` |
+| Mail           | `list_mails`, `search_mails`, `search_mails_multi`, `get_mail`, `send_mail`, `reply_mail`, `forward_mail`, `move_mail`, `delete_mail`, `mark_mail`, `save_attachments` |
 | Folders        | `list_folders`, `create_folder` |
 | Calendar       | `list_events`, `get_event`, `create_event`, `update_event`, `delete_event`, `respond_event` |
 | Contacts       | `list_contacts`, `search_contacts` (incl. org directory), `get_contact`, `resolve_name` |
@@ -100,7 +100,12 @@ Two staging tricks worth knowing:
 
 ## Default workflow
 
-1. **Identify the item.** For mail, prefer `search_mails` over `list_mails` when the user describes content (subject keyword, sender name). For calendar, `list_events` with a date range. Capture `entry_id`s as you go (`response_format='json'` makes this clean).
+**Outlook MCP has one STA COM worker. Never issue Outlook tool calls in parallel.**
+For more than one folder, use `outlook_search_mails_multi`; otherwise serialize
+calls. If a call times out, do not immediately retry it—allow current work to
+clear first.
+
+1. **Identify the item.** For mail, prefer `search_mails` over `list_mails` when the user describes content (subject keyword, sender name). Include Archive for historical/exhaustive requests, and use `search_mails_multi` for Archive plus other relevant folders. Use date bounds only when supplied or established from context. Follow `continuation` until `complete=true` before claiming exhaustive coverage; `limit=100` limits displayed matches, not candidate coverage. For calendar, `list_events` with a date range. Capture `entry_id`s as you go (`response_format='json'` makes this clean).
 2. **Read the full record before editing or replying.** `get_mail` / `get_event` return the full body — list/search results only include a 200-char preview, which is not enough to write a grounded reply.
 3. **Confirm destructive or outbound actions** unless explicitly authorized. State the verb, recipients, and key fields. For replies, show the user the body you're about to send, or save it as a draft and tell them where to find it.
 4. **Act, then report briefly.** "Sent — replied-all to 'Re: Q3 budget' with the revised numbers." Don't echo raw JSON unless asked.

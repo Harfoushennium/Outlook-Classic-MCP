@@ -13,6 +13,7 @@ from outlook_mcp.server import build_server
 UI_TOOLS = {
     "outlook_list_mails": "ui://outlook/mail-list.html",
     "outlook_search_mails": "ui://outlook/mail-list.html",
+    "outlook_search_mails_multi": "ui://outlook/mail-list.html",
     "outlook_get_mail": "ui://outlook/mail-view.html",
     "outlook_list_events": "ui://outlook/calendar.html",
     "outlook_list_contacts": "ui://outlook/contacts.html",
@@ -40,6 +41,12 @@ def test_non_ui_tools_have_no_ui_meta(server):
     for t in tools:
         if t.name not in UI_TOOLS:
             assert not (t.meta or {}).get("ui"), t.name
+
+
+def test_multi_folder_search_schema_caps_folders_at_four(server):
+    tools = asyncio.run(server.list_tools())
+    multi = next(t for t in tools if t.name == "outlook_search_mails_multi")
+    assert multi.inputSchema["properties"]["folders"]["maxItems"] == 4
 
 
 def test_ui_resources_registered_and_render(server):
@@ -76,3 +83,9 @@ def test_ui_result_carries_both_representations():
 def test_ui_meta_rejects_unknown_view():
     with pytest.raises(ValueError):
         ui_mod.ui_meta("nope")
+
+
+def test_mail_list_refresh_preserves_multi_folder_tool():
+    html = ui_mod._render("mail-list")
+    assert 'if (a.folders !== undefined) toolName = "outlook_search_mails_multi";' in html
+    assert 'else if (a.query !== undefined) toolName = "outlook_search_mails";' in html

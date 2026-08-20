@@ -88,7 +88,9 @@ $("refreshBtn").innerHTML = icon("refresh", 15);
 MCPApp.onToolInput(p => {
   const a = (p && p.arguments) || {};
   toolArgs = a;
-  if (a.query !== undefined) toolName = "outlook_search_mails";
+  if (a.folders !== undefined) toolName = "outlook_search_mails_multi";
+  else if (a.query !== undefined) toolName = "outlook_search_mails";
+  else toolName = "outlook_list_mails";
   if (a.unread_only) unreadOnly = true;
 });
 

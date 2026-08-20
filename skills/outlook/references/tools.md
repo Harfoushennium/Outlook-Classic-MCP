@@ -4,7 +4,7 @@ Every `outlook_*` tool, with parameters, defaults, return shape, and notes on ch
 
 ## Contents
 
-- [Mail](#mail) — list_mails, search_mails, get_mail, send_mail, reply_mail, forward_mail, move_mail, delete_mail, mark_mail, save_attachments
+- [Mail](#mail) — list_mails, search_mails, search_mails_multi, get_mail, send_mail, reply_mail, forward_mail, move_mail, delete_mail, mark_mail, save_attachments
 - [Folders](#folders) — list_folders, create_folder
 - [Calendar](#calendar) — list_events, get_event, create_event, update_event, delete_event, respond_event
 - [Contacts](#contacts) — list_contacts, search_contacts, get_contact, resolve_name
@@ -46,13 +46,27 @@ Search a single folder by subject/body, subject-only, sender, or raw DASL. Read-
 | `folder`         | string   | `"inbox"`        | Where to search. |
 | `scope`          | enum     | `"subject_body"` | `subject_body` (default), `subject`, `from`, or `dasl`. |
 | `limit`          | int 1–100| `25`             | |
+| `since`          | ISO-8601 | `null`           | Inclusive `ReceivedTime` lower bound. |
+| `until`          | ISO-8601 | `null`           | Inclusive `ReceivedTime` upper bound. |
+| `continuation`   | string   | `null`           | Opaque token returned by an incomplete page. |
 | `response_format`| str      | `markdown`       | |
 
-**Returns**: `{ query, scope, folder, count, items: [...] }`. Items have the same summary shape as `list_mails`.
+**Returns**: `{ query, scope, folder, count, items, complete, has_more, continuation, candidates_examined, candidate_count, elapsed_ms }`. Items have the same summary shape as `list_mails`. Continue with the exact same request plus `continuation` until `complete=true` before treating coverage as exhaustive.
 
 Multi-word queries match items containing **all** the words (not the exact phrase), so `"teams not working"` finds "MESP-1 teams is not working". `scope='from'` matches display name, raw address, **and** the real SMTP address (works for Exchange senders too).
 
 `scope='dasl'` is for power use — pass a complete `@SQL=...` filter and the server applies it raw. Only reach for this when subject_body/subject/from can't express what the user wants.
+
+### `outlook_search_mails_multi`
+
+Search multiple folders serially in one COM operation. Prefer this over parallel
+single-folder calls. Parameters are `query`, required `folders: list[str]`,
+`scope`, `limit`, `since`, `until`, `continuation`, and `response_format`.
+
+**Returns**: single-search fields plus `folders_searched`, `folder_counts`, and
+`folder_coverage`. Results are deduplicated by exact `entry_id` and globally
+sorted newest-first. Continue until `complete=true`; no partial page is
+exhaustive.
 
 ### `outlook_get_mail`
 

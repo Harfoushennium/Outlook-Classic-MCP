@@ -68,6 +68,45 @@ def test_format_markdown_mail_collection():
     assert "abc" in out
 
 
+def test_format_markdown_continuation_uses_opaque_token_not_offset():
+    payload = {
+        "count": 1,
+        "query": "alpha",
+        "items": [
+            {
+                "subject": "Hello",
+                "from": "Alice",
+                "received": "2026-04-25T10:00:00",
+                "entry_id": "abc",
+            }
+        ],
+        "has_more": True,
+        "continuation": "opaque-token",
+    }
+    out = format_response(payload, "markdown")
+    assert "`continuation=opaque-token`" in out
+    assert "offset=" not in out
+
+
+def test_format_markdown_list_pagination_uses_next_offset_only():
+    payload = {
+        "count": 1,
+        "items": [
+            {
+                "subject": "Hello",
+                "from": "Alice",
+                "received": "2026-04-25T10:00:00",
+                "entry_id": "abc",
+            }
+        ],
+        "has_more": True,
+        "next_offset": 25,
+    }
+    out = format_response(payload, "markdown")
+    assert "`offset=25`" in out
+    assert "continuation=" not in out
+
+
 def test_format_markdown_categories_collection():
     payload = {
         "count": 2,

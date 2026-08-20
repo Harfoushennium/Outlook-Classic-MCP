@@ -22,7 +22,21 @@ All datetimes the integration returns are in the **user's local timezone with an
 
 ## "Search doesn't find the email I described"
 
-`outlook_search_mails` matches items containing **all** the query words in any order — not the exact phrase, and not fuzzy. If a multi-word query misses, drop to the one or two most distinctive words. Keep in mind it searches **one folder at a time** (default: inbox) — check Sent or other folders explicitly if relevant.
+`outlook_search_mails` matches items containing **all** the query words in any order — not the exact phrase, and not fuzzy. If a multi-word query misses, drop to the one or two most distinctive words. It searches one folder; use `outlook_search_mails_multi` for Archive plus other relevant folders and follow continuation pages until `complete=true`.
+
+## Broad historical search makes Outlook appear frozen
+
+Outlook exposes one STA COM worker. Parallel searches only create a serial
+backlog, and broad body scans can keep Outlook busy. Never issue Outlook calls
+in parallel. Use exact subjects, senders, or document numbers first; apply date
+bounds only when the user supplied or established them; use
+`outlook_search_mails_multi` for multiple folders; and continue one page at a
+time until `complete=true`.
+
+If Outlook becomes unresponsive: stop issuing searches, wait for current MCP
+work to clear, reopen classic Outlook manually only if it remains frozen,
+restart/reload the MCP only after Outlook responds, then resume with one serial,
+selective query. Do not immediately retry a timeout.
 
 ## Toggling a rule changed the user's actual mail flow before they confirmed
 

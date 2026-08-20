@@ -72,11 +72,22 @@ def register(mcp, bridge) -> None:
     )
     @safe_call
     async def outlook_search_mails(
-        query: Annotated[str, Field(min_length=1, description="Search keywords or DASL filter.")],
-        folder: Annotated[str, Field(description="Folder to search in.")] = "inbox",
+        query: Annotated[
+            str,
+            Field(
+                min_length=1,
+                max_length=4096,
+                description="Search keywords or DASL filter.",
+            ),
+        ],
+        folder: Annotated[
+            str,
+            Field(min_length=1, max_length=512, description="Folder to search in."),
+        ] = "inbox",
         scope: Annotated[
             str,
             Field(
+                pattern=r"^(subject_body|subject|from|dasl)$",
                 description=(
                     "Where to look: 'subject_body' (default), 'subject', 'from', "
                     "or 'dasl' to pass `query` as a raw DASL @SQL filter."
@@ -84,6 +95,9 @@ def register(mcp, bridge) -> None:
             ),
         ] = "subject_body",
         limit: Annotated[int, Field(ge=1, le=100)] = 25,
+        since: Annotated[Optional[str], Field(description="ISO-8601 inclusive lower bound.")] = None,
+        until: Annotated[Optional[str], Field(description="ISO-8601 inclusive upper bound.")] = None,
+        continuation: Annotated[Optional[str], Field(description="Opaque token from a partial search.")] = None,
         response_format: Annotated[str, Field(description="'markdown' or 'json'.")] = "markdown",
     ) -> CallToolResult:
         """Search a mail folder by subject, body, or sender."""
@@ -93,6 +107,65 @@ def register(mcp, bridge) -> None:
             folder=folder,
             limit=limit,
             scope=scope,
+            since=since,
+            until=until,
+            continuation=continuation,
+        )
+        return ui_result(format_response(data, response_format), data)
+
+    @mcp.tool(
+        name="outlook_search_mails_multi",
+        annotations={
+            "title": "Search multiple Outlook mail folders serially",
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
+        meta=ui_meta("mail-list"),
+        structured_output=False,
+    )
+    @safe_call
+    async def outlook_search_mails_multi(
+        query: Annotated[
+            str,
+            Field(
+                min_length=1,
+                max_length=4096,
+                description="Search keywords or DASL filter.",
+            ),
+        ],
+        folders: Annotated[
+            list[Annotated[str, Field(min_length=1, max_length=512)]],
+            Field(
+                min_length=1,
+                max_length=4,
+                description="Up to 4 folders, searched serially in this order.",
+            ),
+        ],
+        scope: Annotated[
+            str,
+            Field(
+                pattern=r"^(subject_body|subject|from|dasl)$",
+                description="'subject_body', 'subject', 'from', or 'dasl'.",
+            ),
+        ] = "subject_body",
+        limit: Annotated[int, Field(ge=1, le=100)] = 25,
+        since: Annotated[Optional[str], Field(description="ISO-8601 inclusive lower bound.")] = None,
+        until: Annotated[Optional[str], Field(description="ISO-8601 inclusive upper bound.")] = None,
+        continuation: Annotated[Optional[str], Field(description="Opaque token from a partial search.")] = None,
+        response_format: Annotated[str, Field(description="'markdown' or 'json'.")] = "markdown",
+    ) -> CallToolResult:
+        """Search multiple folders in one serial COM operation."""
+        data = await bridge.call(
+            mail_client.search_mails_multi,
+            query=query,
+            folders=folders,
+            scope=scope,
+            limit=limit,
+            since=since,
+            until=until,
+            continuation=continuation,
         )
         return ui_result(format_response(data, response_format), data)
 

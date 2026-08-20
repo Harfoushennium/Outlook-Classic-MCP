@@ -163,9 +163,18 @@ def _render_collection(data: dict[str, Any]) -> str:
 
     if data.get("has_more"):
         lines.append("")
-        lines.append(
-            f"_More results available — pass `offset={data.get('next_offset')}` to continue._"
-        )
+        continuation = data.get("continuation")
+        if continuation is not None:
+            lines.append(
+                "_More results available — pass "
+                f"`continuation={continuation}` to continue._"
+            )
+        elif data.get("next_offset") is not None:
+            lines.append(
+                f"_More results available — pass `offset={data['next_offset']}` to continue._"
+            )
+        else:
+            lines.append("_More results available._")
     return "\n".join(lines)
 
 

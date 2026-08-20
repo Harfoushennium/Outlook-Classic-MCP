@@ -1,0 +1,720 @@
+"""Deterministic fake-COM coverage for selective, resumable mail search."""
+
+from __future__ import annotations
+
+import base64
+import json
+import re
+from datetime import datetime, timedelta
+from types import SimpleNamespace
+
+import pytest
+
+
+class FakeMail:
+    Class = 43
+    Attachments = SimpleNamespace(Count=0)
+    SenderName = "Sender"
+    SenderEmailAddress = "sender@example.com"
+    To = "recipient@example.com"
+    UnRead = False
+    FlagStatus = 0
+    Importance = 1
+
+    def __init__(self, entry_id: str, subject: str, body: str, received: datetime):
+        self.EntryID = entry_id
+        self.Subject = subject
+        self._body = body
+        self.ReceivedTime = received
+        self.body_reads = 0
+
+    @property
+    def Body(self):
+        self.body_reads += 1
+        return self._body
+
+
+class FakeItems:
+    def __init__(self, items):
+        self._items = list(items)
+
+    @property
+    def Count(self):
+        return len(self._items)
+
+    def __iter__(self):
+        return iter(self._items)
+
+    def Sort(self, field, descending):
+        self._items.sort(
+            key=lambda item: (item.ReceivedTime, item.EntryID), reverse=descending
+        )
+
+    def Restrict(self, expression):
+        selected = self._items
+        terms = re.findall(r"LIKE '%(.*?)%'", expression, flags=re.IGNORECASE)
+        if not terms:
+            terms = re.findall(
+                r"ci_phrasematch\s+'(.*?)'", expression, flags=re.IGNORECASE
+            )
+        if terms:
+            term = terms[0].replace("''", "'").lower()
+            if "fromemail" in expression.lower():
+                selected = [
+                    item
+                    for item in selected
+                    if term in item.SenderName.lower()
+                    or term in item.SenderEmailAddress.lower()
+                ]
+            elif "textdescription" in expression.lower():
+                selected = [
+                    item
+                    for item in selected
+                    if term in item.Subject.lower() or term in item._body.lower()
+                ]
+            else:
+                selected = [item for item in selected if term in item.Subject.lower()]
+        for operator, raw in re.findall(
+            r"\[ReceivedTime\]\s*(>=|<=)\s*'([^']+)'", expression
+        ):
+            boundary = datetime.strptime(raw, "%m/%d/%Y %I:%M %p")
+            if operator == ">=":
+                selected = [item for item in selected if item.ReceivedTime >= boundary]
+            else:
+                selected = [item for item in selected if item.ReceivedTime <= boundary]
+        return FakeItems(selected)
+
+
+class ReceivedOnlySortItems(FakeItems):
+    """Model Outlook's unspecified ordering for equal ReceivedTime values."""
+
+    def Sort(self, field, descending):
+        self._items.sort(key=lambda item: item.ReceivedTime, reverse=descending)
+
+    def Restrict(self, expression):
+        return ReceivedOnlySortItems(super().Restrict(expression)._items)
+
+
+class ReorderingEqualTimeItems(ReceivedOnlySortItems):
+    def __init__(self, items, calls=None):
+        super().__init__(items)
+        self._calls = calls if calls is not None else []
+
+    def Restrict(self, expression):
+        selected = super().Restrict(expression)._items
+        if len(self._calls) % 2:
+            selected.reverse()
+        self._calls.append(expression)
+        return ReorderingEqualTimeItems(selected, self._calls)
+
+
+@pytest.fixture
+def folder(monkeypatch):
+    now = datetime(2026, 8, 20, 12, 0)
+    mails = [
+        FakeMail(f"noise-{index}", "SAFEEN3000", "common anchor", now - timedelta(minutes=index))
+        for index in range(12_500)
+    ]
+    for index in (30, 120, 350):
+        mails[index]._body += " DC4"
+        mails[index].EntryID = f"match-{index}"
+    fake_folder = SimpleNamespace(Name="Archive", Items=FakeItems(mails))
+    monkeypatch.setattr(
+        "outlook_mcp.client.mail.resolve_folder", lambda namespace, name: fake_folder
+    )
+    return fake_folder, mails
+
+
+def test_selective_anchor_and_continuation_are_lossless(folder):
+    from outlook_mcp.client.mail import search_mails
+
+    _fake_folder, mails = folder
+    first = search_mails(
+        None,
+        None,
+        query="SAFEEN3000 DC4",
+        folder="Archive",
+        limit=25,
+        candidate_page_size=2,
+    )
+    assert first["complete"] is False
+    assert first["has_more"] is True
+    assert first["candidates_examined"] == 2
+
+    second = search_mails(
+        None,
+        None,
+        query="SAFEEN3000 DC4",
+        folder="Archive",
+        limit=25,
+        candidate_page_size=2,
+        continuation=first["continuation"],
+    )
+    assert second["complete"] is True
+    assert second["has_more"] is False
+    assert {item["entry_id"] for item in first["items"] + second["items"]} == {
+        "match-30",
+        "match-120",
+        "match-350",
+    }
+    assert sum(mail.body_reads for mail in mails) < 20
+
+
+def test_search_date_bounds_are_inclusive(monkeypatch):
+    from outlook_mcp.client.mail import search_mails
+
+    mails = [
+        FakeMail("before", "alpha", "", datetime(2026, 8, 1, 11, 59)),
+        FakeMail("since", "alpha", "", datetime(2026, 8, 1, 12, 0)),
+        FakeMail("until", "alpha", "", datetime(2026, 8, 2, 12, 0)),
+        FakeMail("after", "alpha", "", datetime(2026, 8, 2, 12, 1)),
+    ]
+    fake_folder = SimpleNamespace(Name="Archive", Items=FakeItems(mails))
+    monkeypatch.setattr(
+        "outlook_mcp.client.mail.resolve_folder", lambda namespace, name: fake_folder
+    )
+    result = search_mails(
+        None,
+        None,
+        query="alpha",
+        folder="Archive",
+        since="2026-08-01T12:00:00",
+        until="2026-08-02T12:00:00",
+    )
+    assert [item["entry_id"] for item in result["items"]] == ["until", "since"]
+
+
+def test_continuation_rejects_changed_request(folder):
+    from outlook_mcp.client.mail import search_mails
+    from outlook_mcp.errors import OutlookError
+
+    first = search_mails(
+        None,
+        None,
+        query="SAFEEN3000 DC4",
+        folder="Archive",
+        candidate_page_size=1,
+    )
+    with pytest.raises(OutlookError, match="does not match"):
+        search_mails(
+            None,
+            None,
+            query="different",
+            folder="Archive",
+            continuation=first["continuation"],
+        )
+
+
+def test_raw_dasl_continuation_is_bound_to_exact_request(monkeypatch):
+    from outlook_mcp.client.mail import search_mails
+    from outlook_mcp.errors import OutlookError
+
+    now = datetime(2026, 8, 20, 12, 0)
+    fake_folder = SimpleNamespace(
+        Name="Archive",
+        Items=FakeItems(
+            [
+                FakeMail("a", "alpha", "", now),
+                FakeMail("b", "alpha", "", now - timedelta(minutes=1)),
+            ]
+        ),
+    )
+    monkeypatch.setattr(
+        "outlook_mcp.client.mail.resolve_folder", lambda namespace, name: fake_folder
+    )
+    expressions = []
+    restrict = fake_folder.Items.Restrict
+    fake_folder.Items.Restrict = lambda expression: (
+        expressions.append(expression) or restrict(expression)
+    )
+    raw = '@SQL="urn:schemas:httpmail:subject" = \'Case  Sensitive\''
+    first = search_mails(
+        None,
+        None,
+        query=raw,
+        scope="dasl",
+        folder="Archive",
+        candidate_page_size=1,
+    )
+    assert expressions == [raw]
+    changed = '@sql="urn:schemas:httpmail:subject" = \'case sensitive\''
+    with pytest.raises(OutlookError, match="does not match"):
+        search_mails(
+            None,
+            None,
+            query=changed,
+            scope="dasl",
+            folder="Archive",
+            candidate_page_size=1,
+            continuation=first["continuation"],
+        )
+
+
+def test_equal_received_time_continuation_is_lossless(monkeypatch):
+    from outlook_mcp.client.mail import search_mails
+
+    received = datetime(2026, 8, 20, 12, 0)
+    fake_folder = SimpleNamespace(
+        Name="Archive",
+        Items=ReorderingEqualTimeItems(
+            [
+                FakeMail("a", "alpha", "", received),
+                FakeMail("b", "alpha", "", received),
+                FakeMail("c", "alpha", "", received),
+            ]
+        ),
+    )
+    monkeypatch.setattr(
+        "outlook_mcp.client.mail.resolve_folder", lambda namespace, name: fake_folder
+    )
+    found = []
+    continuation = None
+    while True:
+        page = search_mails(
+            None,
+            None,
+            query='@SQL="urn:schemas:httpmail:subject" LIKE \'%alpha%\'',
+            scope="dasl",
+            folder="Archive",
+            candidate_page_size=1,
+            continuation=continuation,
+        )
+        found.extend(item["entry_id"] for item in page["items"])
+        if page["complete"]:
+            break
+        continuation = page["continuation"]
+    assert len(found) == 3
+    assert set(found) == {"a", "b", "c"}
+
+
+def test_continuation_uses_boundary_when_newer_mail_arrives(folder):
+    from outlook_mcp.client.mail import search_mails
+
+    fake_folder, mails = folder
+    first = search_mails(
+        None,
+        None,
+        query="SAFEEN3000 DC4",
+        folder="Archive",
+        candidate_page_size=1,
+    )
+    newest = max(mail.ReceivedTime for mail in mails) + timedelta(minutes=1)
+    fake_folder.Items._items.append(FakeMail("arrived-later", "SAFEEN3000 DC4", "", newest))
+
+    second = search_mails(
+        None,
+        None,
+        query="SAFEEN3000 DC4",
+        folder="Archive",
+        candidate_page_size=1,
+        continuation=first["continuation"],
+    )
+    assert second["items"][0]["entry_id"] != first["items"][0]["entry_id"]
+    assert second["items"][0]["entry_id"] != "arrived-later"
+
+
+def test_continuation_is_opaque_random_and_contains_no_mailbox_data(folder):
+    from outlook_mcp.client.mail import search_mails
+
+    first = search_mails(
+        None, None, query="SAFEEN3000 DC4", folder="Archive", candidate_page_size=1
+    )
+    second = search_mails(
+        None, None, query="SAFEEN3000 DC4", folder="Archive", candidate_page_size=1
+    )
+    token = first["continuation"]
+    assert token != second["continuation"]
+    assert re.fullmatch(r"[A-Za-z0-9_-]{43}", token)
+    assert "SAFEEN3000" not in token
+    with pytest.raises((ValueError, json.JSONDecodeError)):
+        json.loads(base64.urlsafe_b64decode(token + "="))
+
+
+def test_fabricated_stateless_continuation_is_rejected(folder):
+    from outlook_mcp.client.mail import search_mails
+    from outlook_mcp.errors import OutlookError
+
+    forged = base64.urlsafe_b64encode(
+        json.dumps(
+            {"payload": {"request": {}, "pending": [{"subject": "stolen"}]}}
+        ).encode()
+    ).decode().rstrip("=")
+    with pytest.raises(OutlookError, match="Invalid|expired"):
+        search_mails(
+            None,
+            None,
+            query="SAFEEN3000 DC4",
+            folder="Archive",
+            continuation=forged,
+        )
+
+
+def test_cursor_store_enforces_ttl_and_lru_bound():
+    from outlook_mcp.client.mail import _CursorStore
+
+    expired = _CursorStore(max_entries=2, ttl_seconds=0)
+    assert expired.get(expired.put({"kind": "test"})) is None
+
+    bounded = _CursorStore(max_entries=1, ttl_seconds=60)
+    evicted = bounded.put({"value": 1})
+    retained = bounded.put({"value": 2})
+    assert bounded.get(evicted) is None
+    assert bounded.get(retained) == {"value": 2}
+
+
+def test_cursor_store_defaults_to_conservative_entry_and_byte_limits():
+    from outlook_mcp.client.mail import _CursorStore
+
+    store = _CursorStore()
+    assert store.max_entries == 128
+    assert store.max_state_bytes == 2 * 1024 * 1024
+
+
+def test_cursor_store_rejects_recursively_oversized_state():
+    from outlook_mcp.client.mail import _CursorStore
+    from outlook_mcp.errors import OutlookError
+
+    store = _CursorStore(max_state_bytes=256)
+    with pytest.raises(OutlookError, match="exceeds.*byte"):
+        store.put({"nested": [{"mailbox_data": "x" * 1024}]})
+    assert not store._entries
+
+
+def _single_cursor_state(request):
+    return {
+        "kind": "single",
+        "request": request,
+        "anchor": "alpha",
+        "examined": set(),
+        "last": None,
+        "snapshot": None,
+    }
+
+
+def _multi_cursor_state(request, child_token):
+    return {
+        "kind": "multi",
+        "request": request,
+        "folders": {
+            "inbox": {
+                "folder": "Inbox",
+                "token": child_token,
+                "complete": False,
+                "buffer": [],
+            }
+        },
+        "seen": set(),
+        "folder_counts": {},
+    }
+
+
+def test_loading_multi_cursor_refreshes_referenced_child_ttl(monkeypatch):
+    import outlook_mcp.client.mail as mail
+
+    now = [0.0]
+    monkeypatch.setattr(mail.time, "monotonic", lambda: now[0])
+    store = mail._CursorStore(ttl_seconds=1)
+    monkeypatch.setattr(mail, "_CURSORS", store)
+    request = {"query": "alpha"}
+    child = store.put(_single_cursor_state({"folder": "inbox"}))
+    parent = store.put(_multi_cursor_state(request, child))
+
+    now[0] = 0.75
+    mail._load_continuation(parent, kind="multi", request=request)
+    now[0] = 1.25
+    assert store.get(child) is not None
+
+
+def test_loading_multi_cursor_reports_expired_referenced_child(monkeypatch):
+    import outlook_mcp.client.mail as mail
+    from outlook_mcp.errors import OutlookError
+
+    now = [0.0]
+    monkeypatch.setattr(mail.time, "monotonic", lambda: now[0])
+    store = mail._CursorStore(ttl_seconds=1)
+    monkeypatch.setattr(mail, "_CURSORS", store)
+    request = {"query": "alpha"}
+    child = store.put(_single_cursor_state({"folder": "inbox"}))
+    now[0] = 0.5
+    parent = store.put(_multi_cursor_state(request, child))
+
+    now[0] = 1.1
+    with pytest.raises(OutlookError, match="referenced child.*expired"):
+        mail._load_continuation(parent, kind="multi", request=request)
+
+
+def test_missing_boundary_restarts_and_skips_examined_candidates(monkeypatch):
+    from outlook_mcp.client.mail import search_mails
+
+    now = datetime(2026, 8, 20, 12, 0)
+    mails = [
+        FakeMail("a", "alpha", "", now),
+        FakeMail("b", "alpha", "", now - timedelta(minutes=1)),
+        FakeMail("c", "alpha", "", now - timedelta(minutes=2)),
+    ]
+    fake_folder = SimpleNamespace(Name="Inbox", Items=FakeItems(mails))
+    monkeypatch.setattr(
+        "outlook_mcp.client.mail.resolve_folder", lambda namespace, name: fake_folder
+    )
+    first = search_mails(
+        None, None, query="alpha", candidate_page_size=1, limit=10
+    )
+    assert [item["entry_id"] for item in first["items"]] == ["a"]
+
+    # The boundary is deleted and a newer item arrives.  Continuation uses a
+    # high-water snapshot, restarts at the head, and skips the examined ID.
+    fake_folder.Items._items = [mail for mail in mails if mail.EntryID != "a"]
+    fake_folder.Items._items.append(
+        FakeMail("new-after-snapshot", "alpha", "", now + timedelta(minutes=1))
+    )
+    second = search_mails(
+        None,
+        None,
+        query="alpha",
+        candidate_page_size=1,
+        limit=10,
+        continuation=first["continuation"],
+    )
+    third = search_mails(
+        None,
+        None,
+        query="alpha",
+        candidate_page_size=1,
+        limit=10,
+        continuation=second["continuation"],
+    )
+    assert [item["entry_id"] for item in second["items"]] == ["b"]
+    assert [item["entry_id"] for item in third["items"]] == ["c"]
+
+
+def test_multi_folder_pages_are_globally_newest_first(monkeypatch):
+    from outlook_mcp.client.mail import search_mails_multi
+
+    now = datetime(2026, 8, 20, 12, 0)
+    folder_map = {
+        "Inbox": SimpleNamespace(
+            Name="Inbox",
+            Items=FakeItems(
+                [
+                    FakeMail("a", "alpha", "", now),
+                    FakeMail("c", "alpha", "", now - timedelta(minutes=3)),
+                ]
+            ),
+        ),
+        "Archive": SimpleNamespace(
+            Name="Archive",
+            Items=FakeItems(
+                [
+                    FakeMail("b", "alpha", "", now - timedelta(minutes=1)),
+                    FakeMail("d", "alpha", "", now - timedelta(minutes=2)),
+                ]
+            ),
+        ),
+    }
+    monkeypatch.setattr(
+        "outlook_mcp.client.mail.resolve_folder",
+        lambda namespace, name: folder_map[name],
+    )
+    pages = []
+    continuation = None
+    while True:
+        page = search_mails_multi(
+            None,
+            None,
+            query="alpha",
+            folders=["Inbox", "Archive"],
+            limit=1,
+            candidate_page_size=1,
+            continuation=continuation,
+        )
+        pages.extend(item["entry_id"] for item in page["items"])
+        if page["complete"]:
+            break
+        continuation = page["continuation"]
+    assert pages == ["a", "b", "d", "c"]
+
+
+def test_multi_folder_equal_received_times_use_entry_id_tie_break(monkeypatch):
+    from outlook_mcp.client.mail import search_mails_multi
+
+    received = datetime(2026, 8, 20, 12, 0)
+    folder_map = {
+        "Inbox": SimpleNamespace(
+            Name="Inbox", Items=FakeItems([FakeMail("a", "alpha", "", received)])
+        ),
+        "Archive": SimpleNamespace(
+            Name="Archive", Items=FakeItems([FakeMail("b", "alpha", "", received)])
+        ),
+    }
+    monkeypatch.setattr(
+        "outlook_mcp.client.mail.resolve_folder",
+        lambda namespace, name: folder_map[name],
+    )
+    result = search_mails_multi(
+        None,
+        None,
+        query="alpha",
+        folders=["Inbox", "Archive"],
+        limit=2,
+        candidate_page_size=2,
+    )
+    assert [item["entry_id"] for item in result["items"]] == ["b", "a"]
+
+
+def test_multi_folder_rejects_duplicate_normalized_folders():
+    from outlook_mcp.client.mail import search_mails_multi
+    from outlook_mcp.errors import OutlookError
+
+    with pytest.raises(OutlookError, match="Duplicate folder"):
+        search_mails_multi(
+            None, None, query="alpha", folders=["Inbox", "inbox/"]
+        )
+
+
+def test_multi_folder_rejects_more_than_four_normalized_folders():
+    from outlook_mcp.client.mail import search_mails_multi
+    from outlook_mcp.errors import OutlookError
+
+    with pytest.raises(OutlookError, match="at most 4"):
+        search_mails_multi(
+            None,
+            None,
+            query="alpha",
+            folders=["Inbox", "Archive", "Projects", "Sent", "Drafts"],
+        )
+
+
+def test_multi_folder_candidate_page_size_is_total_budget_with_continuation(
+    monkeypatch,
+):
+    import outlook_mcp.client.mail as mail
+
+    calls = []
+
+    def fake_search(*args, folder, candidate_page_size, **kwargs):
+        calls.append((folder, candidate_page_size))
+        return {
+            "items": [],
+            "complete": True,
+            "continuation": None,
+            "candidate_count": 1,
+            "candidates_examined": 1,
+        }
+
+    monkeypatch.setattr(mail, "search_mails", fake_search)
+    folders = ["Inbox", "Archive", "Projects", "Sent"]
+    continuation = None
+    calls_per_page = []
+    while True:
+        before = len(calls)
+        page = mail.search_mails_multi(
+            None,
+            None,
+            query="alpha",
+            folders=folders,
+            candidate_page_size=2,
+            continuation=continuation,
+        )
+        calls_per_page.append(calls[before:])
+        assert page["candidates_examined"] <= 2
+        if page["complete"]:
+            break
+        continuation = page["continuation"]
+
+    assert calls_per_page == [
+        [("Inbox", 1), ("Archive", 1)],
+        [("Projects", 1), ("Sent", 1)],
+    ]
+
+
+def test_multi_continuation_is_opaque_and_contains_no_pending_mail(monkeypatch):
+    import outlook_mcp.client.mail as mail
+
+    def fake_search(*args, folder, **kwargs):
+        return {
+            "items": [
+                {
+                    "entry_id": f"{folder}-secret-1",
+                    "received": "2026-08-20T10:00:00",
+                    "subject": "HIGHLY CONFIDENTIAL SUBJECT",
+                    "preview": "private mailbox preview",
+                },
+                {
+                    "entry_id": f"{folder}-secret-2",
+                    "received": "2026-08-19T10:00:00",
+                    "subject": "ANOTHER SECRET",
+                    "preview": "more private mailbox data",
+                },
+            ],
+            "complete": True,
+            "continuation": None,
+            "candidate_count": 2,
+            "candidates_examined": 2,
+        }
+
+    monkeypatch.setattr(mail, "search_mails", fake_search)
+    result = mail.search_mails_multi(
+        None, None, query="alpha", folders=["Inbox", "Archive"], limit=1
+    )
+    token = result["continuation"]
+    assert re.fullmatch(r"[A-Za-z0-9_-]{43}", token)
+    assert "SECRET" not in token and "private" not in token
+    with pytest.raises((ValueError, json.JSONDecodeError)):
+        json.loads(base64.urlsafe_b64decode(token + "="))
+
+
+def test_multi_folder_waits_when_a_folder_has_no_buffered_head(monkeypatch):
+    import outlook_mcp.client.mail as mail
+
+    calls = {"Inbox": 0, "Archive": 0}
+
+    def fake_search(*args, folder, **kwargs):
+        calls[folder] += 1
+        if folder == "Inbox" and calls[folder] == 1:
+            child = mail._issue_continuation(
+                _single_cursor_state({"folder": "inbox"})
+            )
+            return {
+                "items": [],
+                "complete": False,
+                "continuation": child,
+                "candidate_count": 2,
+                "candidates_examined": 1,
+            }
+        item = {
+            "entry_id": folder.lower(),
+            "received": "2026-08-20T10:00:00" if folder == "Inbox" else "2026-08-19T10:00:00",
+        }
+        return {
+            "items": [item],
+            "complete": True,
+            "continuation": None,
+            "candidate_count": 2,
+            "candidates_examined": 1,
+        }
+
+    monkeypatch.setattr(mail, "search_mails", fake_search)
+    first = mail.search_mails_multi(
+        None,
+        None,
+        query="alpha",
+        folders=["Inbox", "Archive"],
+        limit=2,
+        candidate_page_size=1,
+    )
+    assert first["items"] == []
+    continuation = first["continuation"]
+    output = []
+    while not output:
+        page = mail.search_mails_multi(
+            None,
+            None,
+            query="alpha",
+            folders=["Inbox", "Archive"],
+            limit=2,
+            candidate_page_size=1,
+            continuation=continuation,
+        )
+        output.extend(item["entry_id"] for item in page["items"])
+        continuation = page["continuation"]
+    assert output == ["inbox", "archive"]

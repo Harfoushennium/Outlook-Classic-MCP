@@ -20,7 +20,9 @@ import queue
 import subprocess
 import threading
 import time
-from typing import Any, Callable
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Any
 
 from outlook_mcp.errors import is_disconnect_error
 
@@ -32,6 +34,39 @@ logger = logging.getLogger("outlook_mcp.bridge")
 _ATTACH_TIMEOUT_SEC = 60
 _READY_TIMEOUT_SEC = _ATTACH_TIMEOUT_SEC + 5
 _CALL_TIMEOUT_SEC = 60
+_QUEUE_TIMEOUT_SEC = 60
+
+
+class OutlookBusyError(TimeoutError):
+    """Raised when an operation cannot start because the STA queue is busy."""
+
+
+@dataclass
+class _WorkItem:
+    func: Callable[..., Any]
+    args: tuple[Any, ...]
+    kwargs: dict[str, Any]
+    started: threading.Event = field(default_factory=threading.Event)
+    done: threading.Event = field(default_factory=threading.Event)
+    cancelled: threading.Event = field(default_factory=threading.Event)
+    holder: dict[str, Any] = field(default_factory=dict)
+    _transition_lock: threading.Lock = field(default_factory=threading.Lock)
+
+    def try_start(self) -> bool:
+        """Atomically claim pending work for execution."""
+        with self._transition_lock:
+            if self.cancelled.is_set():
+                return False
+            self.started.set()
+            return True
+
+    def cancel_if_pending(self) -> bool:
+        """Cancel only if execution has not atomically claimed this item."""
+        with self._transition_lock:
+            if self.started.is_set():
+                return False
+            self.cancelled.set()
+            return True
 
 
 def _find_outlook_exe() -> str | None:
@@ -65,7 +100,7 @@ def _launch_outlook() -> bool:
         # DETACHED_PROCESS so Outlook outlives this MCP process.
         flags |= getattr(subprocess, "DETACHED_PROCESS", 0)
         flags |= getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-        subprocess.Popen(  # noqa: S603 - path comes from HKLM registry
+        subprocess.Popen(
             [path],
             creationflags=flags,
             close_fds=True,
@@ -237,13 +272,17 @@ class OutlookBridge:
 
             while not self._shutdown.is_set():
                 try:
-                    func, args, kwargs, done, holder = self._queue.get(timeout=0.5)
+                    work = self._queue.get(timeout=0.5)
                 except queue.Empty:
                     continue
+                if not work.try_start():
+                    work.holder["cancelled_before_start"] = True
+                    work.done.set()
+                    continue
                 try:
-                    self._execute(func, args, kwargs, holder)
+                    self._execute(work.func, work.args, work.kwargs, work.holder)
                 finally:
-                    done.set()
+                    work.done.set()
         finally:
             pythoncom.CoUninitialize()
 
@@ -251,31 +290,43 @@ class OutlookBridge:
         """Run ``func(outlook, namespace, *args, **kwargs)`` on the COM thread."""
         if self._thread is None or not self._thread.is_alive():
             raise RuntimeError("Bridge is not running. Did you forget to call start()?")
-        done = threading.Event()
-        holder: dict[str, Any] = {}
-        self._queue.put((func, args, kwargs, done, holder))
-
+        work = _WorkItem(func=func, args=args, kwargs=kwargs)
+        self._queue.put(work)
         loop = asyncio.get_running_loop()
-        signaled = await loop.run_in_executor(
-            None, lambda: done.wait(timeout=_CALL_TIMEOUT_SEC)
-        )
-        if not signaled and self._reconnecting.is_set():
-            # Outlook died mid-call and the COM thread is re-attaching
-            # (possibly cold-launching OUTLOOK.EXE, which takes 15-25s).
-            # Give the reconnect+retry a chance instead of timing out.
-            logger.info("Call is waiting on an Outlook reconnect — extending timeout")
+        try:
+            started = await loop.run_in_executor(
+                None, lambda: work.started.wait(timeout=_QUEUE_TIMEOUT_SEC)
+            )
+            if not started and work.cancel_if_pending():
+                raise OutlookBusyError(
+                    f"Outlook operation did not start within {_QUEUE_TIMEOUT_SEC}s "
+                    f"(queue depth: {self._queue.qsize()}). Do not retry Outlook "
+                    "calls in parallel; wait for the current operation to finish."
+                )
+
             signaled = await loop.run_in_executor(
-                None, lambda: done.wait(timeout=_ATTACH_TIMEOUT_SEC + 10)
+                None, lambda: work.done.wait(timeout=_CALL_TIMEOUT_SEC)
             )
-        if not signaled:
-            raise TimeoutError(
-                f"Outlook operation timed out after {_CALL_TIMEOUT_SEC}s. "
-                "Outlook may be waiting on a dialog (security prompt, "
-                "credential prompt, etc.) — check the Outlook window."
-            )
-        if "error" in holder:
-            raise holder["error"]
-        return holder.get("value")
+            if not signaled and self._reconnecting.is_set():
+                # Outlook died mid-call and the COM thread is re-attaching
+                # (possibly cold-launching OUTLOOK.EXE, which takes 15-25s).
+                # Give the reconnect+retry a chance instead of timing out.
+                logger.info("Call is waiting on an Outlook reconnect — extending timeout")
+                signaled = await loop.run_in_executor(
+                    None, lambda: work.done.wait(timeout=_ATTACH_TIMEOUT_SEC + 10)
+                )
+            if not signaled:
+                raise TimeoutError(
+                    f"Outlook operation timed out after {_CALL_TIMEOUT_SEC}s. "
+                    "Outlook may be waiting on a dialog (security prompt, "
+                    "credential prompt, etc.) — check the Outlook window."
+                )
+            if "error" in work.holder:
+                raise work.holder["error"]
+            return work.holder.get("value")
+        except asyncio.CancelledError:
+            work.cancel_if_pending()
+            raise
 
     def stop(self) -> None:
         self._shutdown.set()

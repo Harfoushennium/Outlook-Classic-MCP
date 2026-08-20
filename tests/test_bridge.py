@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import sys
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -94,3 +95,84 @@ def test_error_surfaces_when_reattach_fails(bridge, monkeypatch):
 
     with pytest.raises(RuntimeError, match="could not be relaunched"):
         asyncio.run(bridge.call(dies))
+
+
+def test_cancelled_queued_call_is_skipped(bridge):
+    async def scenario():
+        entered = threading.Event()
+        release = threading.Event()
+        executed = []
+
+        def blocking(outlook, namespace):
+            entered.set()
+            assert release.wait(timeout=2)
+
+        first = asyncio.create_task(bridge.call(blocking))
+        assert await asyncio.to_thread(entered.wait, 1)
+        second = asyncio.create_task(
+            bridge.call(lambda outlook, namespace: executed.append("stale"))
+        )
+        while bridge._queue.qsize() < 1:
+            await asyncio.sleep(0)
+        second.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await second
+        release.set()
+        await first
+        await asyncio.sleep(0.05)
+        assert executed == []
+
+    asyncio.run(scenario())
+
+
+def test_queue_wait_timeout_marks_work_stale(bridge, monkeypatch):
+    import outlook_mcp.bridge as bridge_mod
+
+    async def scenario():
+        entered = threading.Event()
+        release = threading.Event()
+        executed = []
+
+        def blocking(outlook, namespace):
+            entered.set()
+            assert release.wait(timeout=2)
+
+        monkeypatch.setattr(bridge_mod, "_QUEUE_TIMEOUT_SEC", 0.01)
+        first = asyncio.create_task(bridge.call(blocking))
+        assert await asyncio.to_thread(entered.wait, 1)
+        with pytest.raises(bridge_mod.OutlookBusyError, match="Do not retry"):
+            await bridge.call(lambda outlook, namespace: executed.append("stale"))
+        release.set()
+        await first
+        await asyncio.sleep(0.05)
+        assert executed == []
+
+    asyncio.run(scenario())
+
+
+def test_cancel_and_start_transition_is_atomic():
+    from outlook_mcp.bridge import _WorkItem
+
+    for _ in range(200):
+        work = _WorkItem(func=lambda: None, args=(), kwargs={})
+        barrier = threading.Barrier(3)
+        outcomes = {}
+
+        def start(barrier=barrier, outcomes=outcomes, work=work):
+            barrier.wait()
+            outcomes["started"] = work.try_start()
+
+        def cancel(barrier=barrier, outcomes=outcomes, work=work):
+            barrier.wait()
+            outcomes["cancelled"] = work.cancel_if_pending()
+
+        starter = threading.Thread(target=start)
+        canceller = threading.Thread(target=cancel)
+        starter.start()
+        canceller.start()
+        barrier.wait()
+        starter.join()
+        canceller.join()
+        assert outcomes["started"] is not outcomes["cancelled"]
+        if outcomes["cancelled"]:
+            assert not work.started.is_set()

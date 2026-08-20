@@ -23,6 +23,7 @@ Worked examples for common multi-step Outlook workflows. Each recipe shows the *
 - [17. Toggle a mail rule](#17-toggle-a-mail-rule)
 - [18. Confirm OOO status](#18-confirm-ooo-status)
 - [19. Multi-mailbox: act on a shared mailbox](#19-multi-mailbox-act-on-a-shared-mailbox)
+- [20. Exhaustive historical mail search](#20-exhaustive-historical-mail-search)
 
 ---
 
@@ -294,3 +295,22 @@ When the user has more than one Outlook account or store (e.g. a personal mailbo
 ```
 
 The store display name is whatever Outlook shows in the folder pane (e.g. `"Mailbox - support@example.com"`, `"Online Archive - you@example.com"`, `"Personal Folders"`). Match it case-insensitively.
+
+## 20. Exhaustive historical mail search
+
+Run Outlook calls serially—never in parallel:
+
+```
+1. outlook_search_mails_multi(
+     query="<distinctive terms>",
+     folders=["Archive", "Inbox", "Sent Items"],
+     since=<only if established>, until=<only if established>,
+     response_format="json")
+2. If complete=false, repeat the exact request with continuation=<token>.
+3. Repeat step 2 until complete=true before claiming exhaustive coverage.
+4. outlook_get_mail(entry_id=<material hit>, include_body=true) for final evidence.
+```
+
+Archive must be included when the user asks for historical or exhaustive
+mailbox coverage. `limit=100` is only a per-page result cap, not proof that all
+candidates were covered.

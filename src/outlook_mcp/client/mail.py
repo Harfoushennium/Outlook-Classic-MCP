@@ -2,12 +2,21 @@
 
 from __future__ import annotations
 
+import logging
 import ntpath
 import os
+import re
+import secrets
+import sys
+import threading
+import time
+from collections import OrderedDict
+from dataclasses import dataclass
 from typing import Any
 
 from outlook_mcp.client.folders import _safe_get, get_item_by_id, resolve_folder
 from outlook_mcp.constants import (
+    DEFAULT_FOLDER_MAP,
     IMPORTANCE_MAP,
     OL_CLASS_MAIL,
     OL_CLASS_MEETING_REQUEST,
@@ -29,6 +38,139 @@ WINDOWS_RESERVED_DEVICE_NAMES = {"CON", "PRN", "AUX", "NUL", "CLOCK$"} | {
 # holds the real SMTP address even for Exchange senders (whose fromemail
 # is an EX:/O=... distinguished name).
 SMTP_PROPTAG = "http://schemas.microsoft.com/mapi/proptag/0x5D02001F"
+logger = logging.getLogger("outlook_mcp.client.mail")
+
+_SEARCH_SCOPES = frozenset({"subject_body", "subject", "from", "dasl"})
+_MAX_KEYWORD_QUERY_CHARS = 512
+_MAX_KEYWORD_TERMS = 16
+_MAX_DISTINCT_KEYWORD_TERMS = 8
+_MAX_DASL_QUERY_CHARS = 4096
+
+
+def _normalize_search_request(query: str, scope: str) -> tuple[str, str]:
+    """Validate a search before any Outlook COM work is started."""
+    normalized_scope = str(scope).strip().lower()
+    if normalized_scope not in _SEARCH_SCOPES:
+        raise OutlookError(
+            "Unsupported mail-search scope. Use subject_body, subject, from, or dasl."
+        )
+    normalized_query = str(query).strip()
+    if not normalized_query:
+        raise OutlookError("Mail-search query must not be empty.")
+    max_chars = (
+        _MAX_DASL_QUERY_CHARS
+        if normalized_scope == "dasl"
+        else _MAX_KEYWORD_QUERY_CHARS
+    )
+    if len(normalized_query) > max_chars:
+        raise OutlookError(
+            f"Mail-search query is too long for {normalized_scope} scope "
+            f"(maximum {max_chars} characters)."
+        )
+    if normalized_scope != "dasl":
+        words = normalized_query.split()
+        if len(words) > _MAX_KEYWORD_TERMS:
+            raise OutlookError(
+                f"Keyword mail search accepts at most {_MAX_KEYWORD_TERMS} terms."
+            )
+        if len({word.lower() for word in words}) > _MAX_DISTINCT_KEYWORD_TERMS:
+            raise OutlookError(
+                "Keyword mail search accepts at most 8 distinct terms."
+            )
+    return normalized_query, normalized_scope
+
+
+def _normalize_folder_spec(folder: str | None) -> str:
+    """Validate one folder path before resolving it through Outlook COM."""
+    cleaned = str(folder or "inbox").strip()
+    if not cleaned:
+        raise OutlookError("Mail-search folder must not be empty.")
+    if len(cleaned) > 512:
+        raise OutlookError("Mail-search folder path has a maximum 512 characters.")
+    return cleaned
+
+
+def _normalize_folder_specs(folders: list[str]) -> tuple[list[str], list[str]]:
+    """Normalize folder aliases and reject duplicate/empty COM work."""
+    cleaned = [_normalize_folder_spec(folder) for folder in folders]
+    if not cleaned:
+        raise OutlookError("At least one non-empty folder is required.")
+    normalized = []
+    for folder in cleaned:
+        canonical = folder.replace("\\", "/").strip().strip("/").lower()
+        # Well-known aliases such as deleted/trash and junk/spam resolve to
+        # the same COM folder. Canonicalize them by Outlook folder enum so a
+        # multi-search cannot enqueue duplicate work through different names.
+        if "/" not in canonical and canonical in DEFAULT_FOLDER_MAP:
+            canonical = f"default:{DEFAULT_FOLDER_MAP[canonical]}"
+        normalized.append(canonical)
+    if len(normalized) > 4:
+        raise OutlookError("Multi-folder search accepts at most 4 normalized folders.")
+    if len(set(normalized)) != len(normalized):
+        raise OutlookError("Duplicate folder inputs are not allowed after normalization.")
+    return normalized, cleaned
+
+
+@dataclass(frozen=True)
+class SearchAnchor:
+    word: str
+    count: int | None
+
+
+def _search_restrict_expression(word: str, scope: str, *, indexed: bool = True) -> str:
+    esc = safe_dasl(word)
+    operator = f"ci_phrasematch '{esc}'" if indexed else f"LIKE '%{esc}%'"
+    if scope == "subject":
+        return f'@SQL="urn:schemas:httpmail:subject" {operator}'
+    if scope == "from":
+        # Sender properties are not consistently content-indexed, especially
+        # Exchange distinguished names, so retain the reliable LIKE filter.
+        return (
+            f'@SQL=("urn:schemas:httpmail:fromemail" LIKE \'%{esc}%\' OR '
+            f'"urn:schemas:httpmail:fromname" LIKE \'%{esc}%\' OR '
+            f'"{SMTP_PROPTAG}" LIKE \'%{esc}%\')'
+        )
+    return (
+        f'@SQL=("urn:schemas:httpmail:subject" {operator} OR '
+        f'"urn:schemas:httpmail:textdescription" {operator})'
+    )
+
+
+def choose_rarest_anchor(items: Any, words: list[str], scope: str) -> SearchAnchor:
+    """Choose a selective anchor without issuing extra Outlook Count queries.
+
+    Outlook ``RestrictedItems.Count`` can itself scan a large folder and freeze
+    the UI.  Prefer document-like tokens (punctuated identifiers), then short
+    mixed alpha/numeric location codes such as ``DC4``, and otherwise retain
+    the longest-word fallback. Candidate paging bounds any imperfect choice.
+    """
+    del items, scope  # Kept in the signature for compatibility and testing.
+    distinct = list(dict.fromkeys(words))
+    punctuated = [
+        word for word in distinct if any(not char.isalnum() for char in word)
+    ]
+    if punctuated:
+        word = max(
+            punctuated,
+            key=lambda value: (
+                sum(not char.isalnum() for char in value),
+                len(value),
+            ),
+        )
+        return SearchAnchor(word, None)
+    mixed_codes = [
+        word
+        for word in distinct
+        if len(word) >= 3
+        and any(char.isalpha() for char in word)
+        and any(char.isdigit() for char in word)
+    ]
+    if mixed_codes:
+        return SearchAnchor(min(mixed_codes, key=len), None)
+    numeric = [word for word in distinct if len(word) >= 3 and word.isdigit()]
+    if numeric:
+        return SearchAnchor(max(numeric, key=len), None)
+    return SearchAnchor(max(distinct, key=len), None)
 
 
 def split_search_words(query: str) -> tuple[str, list[str]]:
@@ -56,6 +198,165 @@ def _search_haystack(item: Any, scope: str) -> str:
     else:  # subject_body
         fields = ("Subject", "Body")
     return " ".join(str(_safe_get(item, f, "") or "") for f in fields).lower()
+
+
+def _continuation_fingerprint(
+    folder: str | None,
+    query: str,
+    scope: str,
+    since: str | None,
+    until: str | None,
+    limit: int,
+    candidate_page_size: int,
+) -> dict[str, Any]:
+    normalized_scope = scope.lower()
+    return {
+        "folder": (folder or "inbox").replace("\\", "/").strip("/").lower(),
+        "query": query if normalized_scope == "dasl" else " ".join(query.lower().split()),
+        "scope": normalized_scope,
+        "since": to_iso(from_iso(since)),
+        "until": to_iso(from_iso(until)),
+        "limit": limit,
+        "candidate_page_size": candidate_page_size,
+    }
+
+
+class _CursorStore:
+    """Process-local bounded cursor storage; public tokens are random opaque IDs."""
+
+    def __init__(
+        self,
+        *,
+        max_entries: int = 128,
+        ttl_seconds: float = 900,
+        max_state_bytes: int = 2 * 1024 * 1024,
+    ):
+        self.max_entries = max_entries
+        self.ttl_seconds = ttl_seconds
+        self.max_state_bytes = max_state_bytes
+        self._entries: OrderedDict[str, tuple[float, dict[str, Any]]] = OrderedDict()
+        self._lock = threading.Lock()
+
+    def put(self, state: dict[str, Any]) -> str:
+        state_bytes = _deep_size(state)
+        if state_bytes > self.max_state_bytes:
+            raise OutlookError(
+                f"Mail-search continuation state exceeds the {self.max_state_bytes}-byte limit."
+            )
+        token = secrets.token_urlsafe(32)
+        with self._lock:
+            now = time.monotonic()
+            self._purge(now)
+            while token in self._entries:
+                token = secrets.token_urlsafe(32)
+            self._entries[token] = (now + self.ttl_seconds, state)
+            while len(self._entries) > self.max_entries:
+                self._entries.popitem(last=False)
+        return token
+
+    def get(self, token: str) -> dict[str, Any] | None:
+        if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_-]{43}", token):
+            return None
+        with self._lock:
+            now = time.monotonic()
+            self._purge(now)
+            entry = self._entries.get(token)
+            if entry is None:
+                return None
+            _expires, state = entry
+            self._entries.move_to_end(token)
+            self._entries[token] = (now + self.ttl_seconds, state)
+            return state
+
+    def _purge(self, now: float) -> None:
+        expired = [token for token, (expires, _) in self._entries.items() if expires <= now]
+        for token in expired:
+            self._entries.pop(token, None)
+
+
+def _deep_size(value: Any, seen: set[int] | None = None) -> int:
+    """Return recursive in-process size while counting shared objects once."""
+    if seen is None:
+        seen = set()
+    value_id = id(value)
+    if value_id in seen:
+        return 0
+    seen.add(value_id)
+    size = sys.getsizeof(value)
+    if isinstance(value, dict):
+        size += sum(
+            _deep_size(key, seen) + _deep_size(item, seen)
+            for key, item in value.items()
+        )
+    elif isinstance(value, (list, tuple, set, frozenset)):
+        size += sum(_deep_size(item, seen) for item in value)
+    return size
+
+
+_CURSORS = _CursorStore()
+
+
+def _issue_continuation(state: dict[str, Any]) -> str:
+    return _CURSORS.put(state)
+
+
+def _is_valid_single_cursor_state(state: dict[str, Any]) -> bool:
+    required = {"kind", "request", "anchor", "examined", "last", "snapshot"}
+    return (
+        set(state) == required
+        and state["kind"] == "single"
+        and isinstance(state["request"], dict)
+        and isinstance(state["examined"], set)
+        and (state["anchor"] is None or isinstance(state["anchor"], str))
+        and (state["last"] is None or isinstance(state["last"], dict))
+        and (state["snapshot"] is None or isinstance(state["snapshot"], str))
+    )
+
+
+def _load_continuation(
+    token: str, *, kind: str, request: dict[str, Any]
+) -> dict[str, Any]:
+    state = _CURSORS.get(token)
+    if state is None:
+        raise OutlookError("Invalid or expired mail-search continuation token.")
+    if state.get("kind") != kind or state.get("request") != request:
+        raise OutlookError("Continuation token does not match the current search request.")
+    if kind == "single":
+        if not _is_valid_single_cursor_state(state):
+            raise OutlookError("Invalid mail-search continuation cursor state.")
+    elif kind == "multi":
+        required = {"kind", "request", "folders", "seen", "folder_counts"}
+        valid = (
+            set(state) == required
+            and isinstance(state["folders"], dict)
+            and isinstance(state["seen"], set)
+            and isinstance(state["folder_counts"], dict)
+            and all(
+                isinstance(folder_state, dict)
+                and set(folder_state) == {"folder", "token", "complete", "buffer"}
+                and isinstance(folder_state["folder"], str)
+                and (folder_state["token"] is None or isinstance(folder_state["token"], str))
+                and isinstance(folder_state["complete"], bool)
+                and isinstance(folder_state["buffer"], list)
+                for folder_state in state["folders"].values()
+            )
+        )
+        if not valid:
+            raise OutlookError("Invalid mail-search continuation cursor state.")
+        for folder_state in state["folders"].values():
+            child_token = folder_state["token"]
+            if child_token is None:
+                continue
+            child_state = _CURSORS.get(child_token)
+            if child_state is None:
+                raise OutlookError(
+                    "Multi-folder continuation referenced child cursor is invalid or expired."
+                )
+            if not _is_valid_single_cursor_state(child_state):
+                raise OutlookError(
+                    "Multi-folder continuation referenced an invalid child cursor state."
+                )
+    return state
 
 
 def _mail_summary(item: Any) -> dict[str, Any]:
@@ -191,39 +492,106 @@ def search_mails(
     folder: str | None = "inbox",
     limit: int = 25,
     scope: str = "subject_body",
+    since: str | None = None,
+    until: str | None = None,
+    continuation: str | None = None,
+    candidate_page_size: int = 200,
 ) -> dict[str, Any]:
+    query, scope = _normalize_search_request(query, scope)
+    folder = _normalize_folder_spec(folder)
+    started_at = time.monotonic()
+    if candidate_page_size < 1:
+        raise OutlookError("candidate_page_size must be at least 1.")
     f = resolve_folder(namespace, folder)
     items = f.Items
-    items.Sort("[ReceivedTime]", True)
 
-    # Multi-word queries: Restrict on the most selective word, then
-    # require the remaining words per item in Python (see
-    # split_search_words for why DASL can't do the AND itself).
+    clauses: list[str] = []
+    since_dt = from_iso(since)
+    until_dt = from_iso(until)
+    if since_dt:
+        clauses.append(f"[ReceivedTime] >= '{since_dt.strftime('%m/%d/%Y %I:%M %p')}'")
+    if until_dt:
+        clauses.append(f"[ReceivedTime] <= '{until_dt.strftime('%m/%d/%Y %I:%M %p')}'")
+    if clauses:
+        items = items.Restrict(" AND ".join(clauses))
+
+    fingerprint = _continuation_fingerprint(
+        folder, query, scope, since, until, limit, candidate_page_size
+    )
+    state = (
+        _load_continuation(continuation, kind="single", request=fingerprint)
+        if continuation
+        else None
+    )
+    if state:
+        state = {**state, "examined": set(state["examined"])}
+
     remaining: list[str] = []
+    anchor_word: str | None = None
     if scope == "dasl":
-        # Caller is explicitly passing a raw DASL filter; don't mangle it.
         filtered = items.Restrict(query)
     else:
-        anchor, remaining = split_search_words(query)
-        esc = safe_dasl(anchor)
-        if scope == "subject":
+        words = [word.lower() for word in query.split() if word] or [query.lower()]
+        anchor_word = (
+            state.get("anchor")
+            if state
+            else choose_rarest_anchor(items, words, scope).word
+        )
+        remaining = list(words)
+        remaining.remove(anchor_word)
+        try:
             filtered = items.Restrict(
-                f"@SQL=\"urn:schemas:httpmail:subject\" LIKE '%{esc}%'"
+                _search_restrict_expression(anchor_word, scope, indexed=True)
             )
-        elif scope == "from":
-            filtered = items.Restrict(
-                f"@SQL=(\"urn:schemas:httpmail:fromemail\" LIKE '%{esc}%' OR "
-                f"\"urn:schemas:httpmail:fromname\" LIKE '%{esc}%' OR "
-                f"\"{SMTP_PROPTAG}\" LIKE '%{esc}%')"
+        except Exception as exc:  # noqa: BLE001 - COM/content index availability varies
+            logger.info(
+                "Indexed Outlook search unavailable; falling back to LIKE: %s", exc
             )
-        else:  # subject_body
             filtered = items.Restrict(
-                f"@SQL=(\"urn:schemas:httpmail:subject\" LIKE '%{esc}%' OR "
-                f"\"urn:schemas:httpmail:textdescription\" LIKE '%{esc}%')"
+                _search_restrict_expression(anchor_word, scope, indexed=False)
             )
 
+    filtered.Sort("[ReceivedTime]", True)
+    examined_ids = state["examined"] if state else set()
+    boundary = state["last"] if state else None
+    snapshot = state["snapshot"] if state else None
+    start_position = 0
+    if snapshot is None:
+        for first_item in filtered:
+            snapshot = to_iso(_safe_get(first_item, "ReceivedTime"))
+            break
+    if boundary:
+        boundary_received = boundary.get("received")
+        for position, item in enumerate(filtered):
+            if to_iso(_safe_get(item, "ReceivedTime")) == boundary_received:
+                # Outlook only sorts on ReceivedTime, so equal-time items may
+                # reorder between calls. Restart at the beginning of the tie
+                # group and rely on examined IDs to preserve every candidate.
+                start_position = position
+                break
+
     results: list[dict[str, Any]] = []
-    for item in filtered:
+    examined = 0
+    last_boundary = boundary
+    exhausted = True
+    for position, item in enumerate(filtered):
+        if position < start_position:
+            continue
+        entry_id = str(_safe_get(item, "EntryID") or "")
+        item_key = (to_iso(_safe_get(item, "ReceivedTime")), entry_id)
+        # Snapshot semantics: a search sees no candidate newer than the newest
+        # candidate present on its first call.  If a boundary disappears, scan
+        # again from the head but skip every candidate already examined.
+        if snapshot is not None and item_key[0] > snapshot:
+            continue
+        if entry_id in examined_ids:
+            continue
+        if examined >= candidate_page_size or len(results) >= limit:
+            exhausted = False
+            break
+        examined += 1
+        examined_ids.add(entry_id)
+        last_boundary = {"received": item_key[0], "entry_id": entry_id}
         cls = _safe_get(item, "Class")
         if cls not in (OL_CLASS_MAIL, OL_CLASS_MEETING_REQUEST):
             continue
@@ -232,8 +600,24 @@ def search_mails(
             if not all(word in haystack for word in remaining):
                 continue
         results.append(_mail_summary(item))
-        if len(results) >= limit:
-            break
+
+    # Avoid ``RestrictedItems.Count`` on broad folders: Outlook may scan the
+    # complete collection and monopolize the STA worker. Exact candidate count
+    # is known only after the bounded cursor reaches the end.
+    candidate_count = len(examined_ids) if exhausted else None
+    complete = exhausted
+    next_token = None
+    if not complete:
+        next_token = _issue_continuation(
+            {
+                "kind": "single",
+                "request": fingerprint,
+                "anchor": anchor_word,
+                "examined": examined_ids,
+                "last": last_boundary,
+                "snapshot": snapshot,
+            }
+        )
 
     return {
         "query": query,
@@ -241,6 +625,183 @@ def search_mails(
         "folder": f.Name,
         "count": len(results),
         "items": results,
+        "complete": complete,
+        "has_more": not complete,
+        "continuation": next_token,
+        "candidates_examined": examined,
+        "candidate_count": candidate_count,
+        "elapsed_ms": round((time.monotonic() - started_at) * 1000, 3),
+    }
+
+
+def search_mails_multi(
+    outlook: Any,
+    namespace: Any,
+    *,
+    query: str,
+    folders: list[str],
+    limit: int = 25,
+    scope: str = "subject_body",
+    since: str | None = None,
+    until: str | None = None,
+    continuation: str | None = None,
+    candidate_page_size: int = 200,
+) -> dict[str, Any]:
+    """Globally merge bounded per-folder search cursors, newest first.
+
+    Cursor state is process-local.  A result is emitted only while every
+    unfinished folder has a buffered head, which makes each choice a valid
+    k-way merge choice rather than a best effort sort of independently paged
+    batches.
+    """
+    query, scope = _normalize_search_request(query, scope)
+    normalized, folders = _normalize_folder_specs(folders)
+    if candidate_page_size < 1:
+        raise OutlookError("candidate_page_size must be at least 1.")
+    per_folder_candidate_page_size = max(1, candidate_page_size // len(normalized))
+    normalized_scope = scope.lower()
+    request = {
+        "query": query if normalized_scope == "dasl" else " ".join(query.lower().split()),
+        "folders": normalized,
+        "scope": normalized_scope,
+        "since": to_iso(from_iso(since)),
+        "until": to_iso(from_iso(until)),
+        "limit": limit,
+        "candidate_page_size": candidate_page_size,
+    }
+    if continuation:
+        loaded = _load_continuation(continuation, kind="multi", request=request)
+        folder_states = {
+            key: {**value, "buffer": list(value["buffer"])}
+            for key, value in loaded["folders"].items()
+        }
+        seen = set(loaded["seen"])
+        folder_counts = dict(loaded["folder_counts"])
+    else:
+        folder_states = {
+            key: {"folder": folder, "token": None, "complete": False, "buffer": []}
+            for key, folder in zip(normalized, folders)
+        }
+        seen = set()
+        folder_counts = {}
+
+    coverage: dict[str, dict[str, Any]] = {}
+    candidates_examined = 0
+    candidate_budget_remaining = candidate_page_size
+    fetched: set[str] = set()
+
+    def fill_head(key: str) -> bool:
+        nonlocal candidate_budget_remaining, candidates_examined
+        folder_state = folder_states[key]
+        while folder_state["buffer"] and folder_state["buffer"][0].get("entry_id") in seen:
+            folder_state["buffer"].pop(0)
+        if folder_state["buffer"] or folder_state["complete"]:
+            return True
+        if key in fetched:
+            return False
+        if candidate_budget_remaining < 1:
+            return False
+        fetched.add(key)
+        page = search_mails(
+            outlook,
+            namespace,
+            query=query,
+            folder=folder_state["folder"],
+            limit=max(1, limit),
+            scope=scope,
+            since=since,
+            until=until,
+            continuation=folder_state["token"],
+            candidate_page_size=min(
+                per_folder_candidate_page_size, candidate_budget_remaining
+            ),
+        )
+        folder_counts[folder_state["folder"]] = page["candidate_count"]
+        candidates_examined += page["candidates_examined"]
+        candidate_budget_remaining -= page["candidates_examined"]
+        coverage[folder_state["folder"]] = {
+            "complete": page["complete"],
+            "candidate_count": page["candidate_count"],
+            "candidates_examined": page["candidates_examined"],
+        }
+        buffered_ids = {
+            item.get("entry_id")
+            for other in folder_states.values()
+            for item in other["buffer"]
+        }
+        additions = [
+            item for item in page["items"]
+            if item.get("entry_id") and item.get("entry_id") not in seen
+            and item.get("entry_id") not in buffered_ids
+        ]
+        additions.sort(
+            key=lambda item: (item.get("received") or "", item.get("entry_id") or ""),
+            reverse=True,
+        )
+        folder_state["buffer"].extend(additions)
+        folder_state["complete"] = bool(page["complete"])
+        folder_state["token"] = None if page["complete"] else page["continuation"]
+        return bool(folder_state["buffer"]) or folder_state["complete"]
+
+    # Establish one trustworthy head for every unfinished input before emit.
+    ready = all(fill_head(key) for key in normalized)
+    output: list[dict[str, Any]] = []
+    while ready and len(output) < limit:
+        ready = all(fill_head(key) for key in normalized)
+        if not ready:
+            break
+        heads = [
+            (state["buffer"][0], key)
+            for key, state in folder_states.items()
+            if state["buffer"]
+        ]
+        if not heads:
+            break
+        item, key = max(
+            heads,
+            key=lambda pair: (
+                pair[0].get("received") or "",
+                pair[0].get("entry_id") or "",
+            ),
+        )
+        folder_states[key]["buffer"].pop(0)
+        entry_id = item.get("entry_id")
+        if entry_id in seen:
+            continue
+        seen.add(entry_id)
+        output.append(item)
+
+    complete = all(
+        state["complete"] and not state["buffer"] for state in folder_states.values()
+    )
+    next_token = None
+    if not complete:
+        next_token = _issue_continuation(
+            {
+                "kind": "multi",
+                "request": request,
+                "folders": folder_states,
+                "seen": seen,
+                "folder_counts": folder_counts,
+            }
+        )
+    for state in folder_states.values():
+        coverage.setdefault(
+            state["folder"],
+            {"complete": state["complete"], "buffered": len(state["buffer"])},
+        )
+    return {
+        "query": query,
+        "scope": scope,
+        "folders_searched": list(folders),
+        "folder_counts": folder_counts,
+        "folder_coverage": coverage,
+        "count": len(output),
+        "items": output,
+        "complete": complete,
+        "has_more": not complete,
+        "continuation": next_token,
+        "candidates_examined": candidates_examined,
     }
 
 
