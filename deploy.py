@@ -11,7 +11,6 @@ Usage:
 """
 
 import argparse
-import importlib
 import os
 import shutil
 import subprocess
@@ -20,9 +19,6 @@ from pathlib import Path
 
 WORK_DIR = Path(__file__).resolve().parent
 REPO_PARENT = WORK_DIR.parent  # C:\0\...\0 HERMES (OneDrive root)
-
-# The package is importable as `outlook_mcp` when installed in the venv.
-PACKAGE_NAME = "outlook_mcp"
 
 
 def info(msg: str) -> None:
@@ -47,21 +43,13 @@ def find_uv() -> Path:
     )
 
 
-def is_package_installed(venv_python: Path) -> bool:
-    """Check if outlook_mcp is already installed in the venv."""
-    r = subprocess.run(
-        [str(venv_python), "-c", "import outlook_mcp; print('ok')"],
-        capture_output=True, text=True,
-    )
-    return r.returncode == 0 and "ok" in r.stdout
-
-
 def ensure_venv(root: Path) -> Path:
-    """Create .venv with Python 3.11 and ensure outlook_mcp is installed."""
     venv_python = root / ".venv" / "Scripts" / "python.exe"
     venv_pip = root / ".venv" / "Scripts" / "pip.exe"
 
-    if not venv_python.exists():
+    if venv_python.exists():
+        info(f"  venv exists: {venv_python}")
+    else:
         info("  Creating venv with Python 3.11...")
         uv = find_uv()
         r = run([str(uv), "venv", ".venv", "--python", "3.11"], cwd=root)
@@ -69,39 +57,21 @@ def ensure_venv(root: Path) -> Path:
             info(f"  uv venv failed: {r.stderr}")
             sys.exit(1)
 
-    # Check if package is already installed
-    if is_package_installed(venv_python):
-        info(f"  Package already installed: {venv_python}")
-        return venv_python
-
     info("  Installing package in editable mode...")
-    # Try venv pip first
     if venv_pip.exists():
         r = run([str(venv_pip), "install", "-e", ".", "--quiet"], cwd=root)
         if r.returncode == 0:
             info("  installed via venv pip")
             return venv_python
-        info(f"  venv pip failed: {r.stderr[:200]}")
+        info(f"  venv pip failed, falling back to uv pip")
 
-    # Try uv pip with --no-build-isolation (avoids build-step hardlink issues)
     uv = find_uv()
-    r = run(
-        [str(uv), "pip", "install", "-e", ".", "--quiet", "--no-build-isolation", "--no-cache"],
-        cwd=root,
-    )
-    if r.returncode == 0:
-        info("  installed via uv pip (no-build-isolation)")
-        return venv_python
-
-    info(f"  uv pip failed: {r.stderr[:300]}")
-    # Last resort: use system pip via the venv python
-    r = run([str(venv_python), "-m", "pip", "install", "-e", ".", "--quiet"], cwd=root)
-    if r.returncode == 0:
-        info("  installed via system pip")
-        return venv_python
-
-    info(f"  ALL install methods failed. Package not installed.")
-    info("  The MCP server will still work if outlook_mcp is importable.")
+    r = run([str(uv), "pip", "install", "-e", ".", "--quiet", "--no-build-isolation"], cwd=root)
+    if r.returncode != 0:
+        r = run([str(uv), "pip", "install", "-e", ".", "--quiet"], cwd=root)
+        if r.returncode != 0:
+            info(f"  install failed: {r.stderr}")
+            sys.exit(1)
     return venv_python
 
 
@@ -113,8 +83,9 @@ def find_hermes_home() -> Path:
     if fallback.exists():
         return fallback.resolve()
     raise RuntimeError(
-        "Cannot determine Hermes home. AppData\\Local\\hermes not found. "
-        "Use --target-home to specify."
+        f"Cannot determine Hermes home. "
+        f"AppData\\Local\\hermes not found. "
+        f"Use --target-home to specify the Hermes home path."
     )
 
 
@@ -214,7 +185,7 @@ def main() -> None:
     info(f"Target Hermes home: {target_home}")
     info(f"Working dir (portable copy): {WORK_DIR}")
 
-    # --- Step 1: ensure venv (skip if already installed) ---
+    # --- Step 1: ensure venv ---
     info("--- Step 1: ensure venv ---")
     venv_python = ensure_venv(WORK_DIR)
 

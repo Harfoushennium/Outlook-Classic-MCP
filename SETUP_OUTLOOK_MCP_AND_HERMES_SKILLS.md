@@ -8,7 +8,7 @@ The portable copy lives under:
 C:\0\OneDrive - NMDC Group\Desktop\NPCC\AI PROJECTS\0 HERMES\outlook-classic-mcp\
 ```
 
-It is self-contained: the Outlook MCP server, all 6 skill source folders, all 5 skill bundles, and the automated deploy script are all inside this one folder.
+**It is self-contained**: the Outlook MCP server, all 6 skill source folders, all 5 skill bundles, and the automated deploy script are all inside this one folder.
 
 ---
 
@@ -16,14 +16,14 @@ It is self-contained: the Outlook MCP server, all 6 skill source folders, all 5 
 
 ```text
 outlook-classic-mcp\
-├── src\                        # MCP server package (outlook_mcp)\
-├── tests\                      # Server tests\
-├── scripts\                    # install_to_clients.py, preview_ui.py, etc.\
+├── src\                        # MCP server package (outlook_mcp)
+├── tests\                      # Server tests
+├── scripts\                    # install_to_clients.py, preview_ui.py, etc.
 ├── skills\
-│   ├── outlook\                # ← Outlook operational skill (SKILL.md + references/) — legacy flat layout
-│   │   ├── SKILL.md\
+│   ├── outlook\                # ← Outlook operational skill (SKILL.md + references/)
+│   │   ├── SKILL.md
 │   │   └── references\
-│   └── skills\                 # ← Other 5 skill source folders (skills/skills/ tree)
+│   └── skills\                 # ← Other 5 skill source folders (nested tree)
 │       ├── productivity\
 │       │   └── outlook-crs-status\  # CRS/MWS/DRS status skill
 │       └── email\
@@ -37,14 +37,15 @@ outlook-classic-mcp\
 │   ├── outlook-email-writer-full.yaml
 │   ├── outlook-inbox-triage-full.yaml
 │   └── outlook-mail-analysis-full.yaml
-├── pyproject.toml              # Package metadata, dependencies, entrypoint\
-├── requirements.txt            # Runtime deps: mcp, pydantic, pywin32\
-├── uv.lock                      # Locked dependency tree\
-├── deploy.py                    # One-command deployment script\
+├── .gitignore                  # Blocks .venv/, __pycache__/, *.egg-info/ (incl. nested)
+├── pyproject.toml              # Package metadata, dependencies, entrypoint
+├── requirements.txt            # Runtime deps: mcp, pydantic, pywin32
+├── uv.lock                      # Locked dependency tree
+├── deploy.py                    # One-command deployment script
 └── SETUP_OUTLOOK_MCP_AND_HERMES_SKILLS.md   # this file
 ```
 
-**No external folders needed.** Everything the setup requires is inside this folder. The earlier setup doc referenced external folders (`hermes-skills/`, `hermes-skill-bundles/`) — that is outdated. Use `deploy.py` instead.
+**Note:** On the work PC, the `AppData\Local\hermes\skills` folder is a symlink to `hermes-home/skills` (a separately-tracked folder). The portable copy does NOT reference `hermes-home/` — `deploy.py` deploys directly to the target Hermes home.
 
 ---
 
@@ -56,7 +57,7 @@ Copy `outlook-classic-mcp/` to the target PC. The recommended path is:
 C:\0\OneDrive - NMDC Group\Desktop\NPCC\AI PROJECTS\0 HERMES\outlook-classic-mcp
 ```
 
-If the target PC username or OneDrive path differs, use any path — the deploy script accepts `--target-home` to set the Hermes home, and the MCP config uses the actual venv path.
+If the target PC username or OneDrive path differs, use any path — `deploy.py` accepts `--target-home` to set the Hermes home, and the MCP config uses the actual venv path.
 
 ---
 
@@ -98,6 +99,17 @@ uv run deploy.py
 4. Deploys all 5 skill bundle YAML files into the target Hermes `skill-bundles/` folder.
 5. Configures the Outlook MCP server in Hermes (sets `mcp_servers.outlook.command`, `args`, `connect_timeout`, `enabled`).
 
+**Skill deployment mapping** (portable copy → target Hermes `skills/`):
+
+| Portable copy source | Target path on home PC |
+|---|---|
+| `skills/outlook/` | `productivity/outlook/` |
+| `skills/skills/productivity/outlook-crs-status/` | `productivity/outlook-crs-status/` |
+| `skills/skills/email/outlook-email-summary/` | `email/outlook-email-summary/` |
+| `skills/skills/email/outlook-email-writer/` | `email/outlook-email-writer/` |
+| `skills/skills/email/outlook-mail-analysis/` | `email/outlook-mail-analysis/` |
+| `skills/skills/email/email-inbox-triage/` | `email/email-inbox-triage/` |
+
 **Optional flags:**
 
 ```bash
@@ -110,21 +122,24 @@ uv run deploy.py
 
 **Deploy script output summary:**
 
-```
+```text
 [deploy] Target Hermes home: C:\Users\<user>\AppData\Local\hermes
-[deploy] Portable copy root: C:\0\...\0 HERMES\outlook-classic-mcp
+[deploy] Working dir (portable copy): C:\...\outlook-classic-mcp
 [deploy] --- Step 1: ensure venv ---
 [deploy]   venv already exists: ...
 [deploy] --- Step 2: deploy skills ---
-[deploy]   DEPLOYED: productivity/outlook/
-[deploy]   DEPLOYED: productivity/outlook-crs-status/
-[deploy]   DEPLOYED: email/outlook-email-summary/
-[deploy]   DEPLOYED: email/outlook-email-writer/
-[deploy]   DEPLOYED: email/outlook-mail-analysis/
-[deploy]   DEPLOYED: email/email-inbox-triage/
+[deploy]   DEPLOYED (flat): productivity/outlook/
+[deploy]   DEPLOYED (nested): productivity/outlook-crs-status/
+[deploy]   DEPLOYED (nested): email/outlook-email-summary/
+[deploy]   DEPLOYED (nested): email/outlook-email-writer/
+[deploy]   DEPLOYED (nested): email/outlook-mail-analysis/
+[deploy]   DEPLOYED (nested): email/email-inbox-triage/
 [deploy] --- Step 3: deploy bundles ---
 [deploy]   DEPLOYED: outlook-crs-report.yaml
-... (all 5 bundles)
+[deploy]   DEPLOYED: outlook-email-summary-full.yaml
+[deploy]   DEPLOYED: outlook-email-writer-full.yaml
+[deploy]   DEPLOYED: outlook-inbox-triage-full.yaml
+[deploy]   DEPLOYED: outlook-mail-analysis-full.yaml
 [deploy] --- Step 4: configure MCP ---
 [deploy]   CONFIG OK: ...
 [deploy] === DEPLOYMENT COMPLETE ===
@@ -179,6 +194,7 @@ After the deploy script completes:
   ```
 - The searchable Archive path varies by Outlook profile. Use `outlook_list_folders` to find it on the target PC.
 - The `deploy.py` script overwrites existing skill folders and bundles on the target — safe to re-run.
+- The work PC's `AppData\Local\hermes\skills` is a symlink to `hermes-home/skills`. On the target PC, ensure the same symlink exists if Hermes expects it — or just ensure the target `skills/` folder path is the one Hermes reads.
 
 ---
 
@@ -194,7 +210,7 @@ After the deploy script completes:
 | `src/outlook_mcp/` | MCP server: bridge, client, tools, UI, schemas |
 | `tests/` | Bridge, mail search, search performance, mail tools, UI, formatting, schemas, paths, safety, errors tests |
 | `scripts/` | `install_to_clients.py`, `preview_ui.py`, `live_reconnect_test.py`, `ui_harness.html` |
-| `skills/outlook/` | Outlook operational skill — flat legacy layout (SKILL.md + references/). Kept at this path; deploy.py copies it into `productivity/outlook/` on the target. |
+| `skills/outlook/` | Outlook operational skill (SKILL.md + references/) — flat layout. deploy.py copies into `productivity/outlook/` on target. |
 | `skills/skills/productivity/outlook-crs-status/` | CRS/MWS/DRS status skill (nested layout) |
 | `skills/skills/email/outlook-email-summary/` | Thread summary skill (nested layout) |
 | `skills/skills/email/outlook-email-writer/` | Diplomatic technical email drafting skill (nested layout) |
