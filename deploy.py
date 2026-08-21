@@ -45,7 +45,6 @@ def find_uv() -> Path:
 
 def ensure_venv(root: Path) -> Path:
     venv_python = root / ".venv" / "Scripts" / "python.exe"
-    venv_pip = root / ".venv" / "Scripts" / "pip.exe"
 
     if venv_python.exists():
         info(f"  venv exists: {venv_python}")
@@ -57,21 +56,17 @@ def ensure_venv(root: Path) -> Path:
             info(f"  uv venv failed: {r.stderr}")
             sys.exit(1)
 
-    info("  Installing package in editable mode...")
-    if venv_pip.exists():
-        r = run([str(venv_pip), "install", "-e", ".", "--quiet"], cwd=root)
-        if r.returncode == 0:
-            info("  installed via venv pip")
-            return venv_python
-        info(f"  venv pip failed, falling back to uv pip")
-
+    info("  Installing package in editable mode (uv pip)...")
     uv = find_uv()
     r = run([str(uv), "pip", "install", "-e", ".", "--quiet", "--no-build-isolation"], cwd=root)
     if r.returncode != 0:
+        # Retry without --no-build-isolation if the first attempt fails
+        info("  uv pip --no-build-isolation failed, retrying without it...")
         r = run([str(uv), "pip", "install", "-e", ".", "--quiet"], cwd=root)
         if r.returncode != 0:
             info(f"  install failed: {r.stderr}")
             sys.exit(1)
+    info("  installed successfully")
     return venv_python
 
 
