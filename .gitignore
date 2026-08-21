@@ -1,8 +1,9 @@
-__pycache__/
-*.egg-info/
-.venv/
-.mypy_cache/
-.pytest_cache/
+# Root-level patterns (also apply to nested dirs via **/ prefix)
+**/__pycache__/
+**/*.egg-info/
+**/.venv/
+**/.mypy_cache/
+**/.pytest_cache/
 *.bak
 build/
 dist/
