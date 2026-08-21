@@ -1,0 +1,6 @@
+name: outlook-crs-report
+skills:
+- outlook
+- outlook-crs-status
+- xlsx
+description: Build CRS/MWS/DRS status reports from Outlook Inbox
