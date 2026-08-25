@@ -487,6 +487,21 @@ def _load_continuation(
     if kind == "single":
         if not _is_valid_single_cursor_state(state):
             raise OutlookError("Invalid mail-search continuation cursor state.")
+    elif kind == "structured":
+        required = {"kind", "request", "strategy", "child_token"}
+        valid = (
+            set(state) == required
+            and state["strategy"] in ("indexed", "like")
+            and (state["child_token"] is None or isinstance(state["child_token"], str))
+        )
+        if not valid:
+            raise OutlookError("Invalid mail-search continuation cursor state.")
+        child_token = state["child_token"]
+        if child_token is not None:
+            if _CURSORS.get(child_token) is None:
+                raise OutlookError(
+                    "Structured search continuation referenced child cursor is invalid or expired."
+                )
     elif kind == "multi":
         required = {"kind", "request", "folders", "seen", "folder_counts"}
         valid = (

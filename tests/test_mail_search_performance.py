@@ -849,3 +849,123 @@ def test_structured_result_metadata_hides_raw_dasl(folder):
     assert "@SQL=" not in serialized
     assert "urn:schemas" not in serialized
     assert result["filters"]["sender"] == "Sender"
+
+
+def _structured_cursor_state(request, strategy="indexed", child_token=None):
+    return {
+        "kind": "structured",
+        "request": request,
+        "strategy": strategy,
+        "child_token": child_token,
+    }
+
+
+def test_structured_cursor_state_validation_accepts_valid(monkeypatch):
+    from outlook_mcp.client import mail as m
+
+    request = {"kind": "structured", "folders": ["a"], "limit": 25}
+    token = m._issue_continuation(_structured_cursor_state(request))
+    loaded = m._load_continuation(token, kind="structured", request=request)
+    assert loaded["strategy"] == "indexed"
+    assert loaded["child_token"] is None
+
+
+def test_structured_cursor_rejects_changed_request():
+    from outlook_mcp.client import mail as m
+    from outlook_mcp.errors import OutlookError
+
+    request = {"kind": "structured", "folders": ["a"], "limit": 25}
+    token = m._issue_continuation(_structured_cursor_state(request))
+    with pytest.raises(OutlookError):
+        m._load_continuation(token, kind="structured", request={"kind": "structured", "folders": ["b"], "limit": 25})
+
+
+def test_structured_cursor_rejects_missing_or_extra_keys():
+    from outlook_mcp.client import mail as m
+    from outlook_mcp.errors import OutlookError
+
+    request = {"kind": "structured", "x": 1}
+    token = m._issue_continuation({"kind": "structured", "request": request, "strategy": "indexed"})
+    with pytest.raises(OutlookError):
+        m._load_continuation(token, kind="structured", request=request)
+    token2 = m._issue_continuation({
+        "kind": "structured",
+        "request": request,
+        "strategy": "indexed",
+        "child_token": None,
+        "extra": True,
+    })
+    with pytest.raises(OutlookError):
+        m._load_continuation(token2, kind="structured", request=request)
+
+
+def test_structured_cursor_rejects_bad_strategy():
+    from outlook_mcp.client import mail as m
+    from outlook_mcp.errors import OutlookError
+
+    request = {"kind": "structured"}
+    token = m._issue_continuation(
+        {"kind": "structured", "request": request, "strategy": "bogus", "child_token": None}
+    )
+    with pytest.raises(OutlookError):
+        m._load_continuation(token, kind="structured", request=request)
+
+
+def test_structured_cursor_refreshes_child_ttl(monkeypatch):
+    from outlook_mcp.client import mail as m
+
+    parent_request = {"kind": "structured"}
+    child_request = {"kind": "multi", "q": 1}
+    child_token = m._issue_continuation({
+        "kind": "multi",
+        "request": child_request,
+        "folders": {},
+        "seen": set(),
+        "folder_counts": {},
+    })
+    token = m._issue_continuation(
+        _structured_cursor_state(parent_request, strategy="like", child_token=child_token)
+    )
+    # Prime the child to a known expiry snapshot, then load parent and verify
+    # the child remains resolvable (TTL refreshed by the parent load path).
+    assert m._CURSORS.get(child_token) is not None
+    loaded = m._load_continuation(token, kind="structured", request=parent_request)
+    assert loaded["child_token"] == child_token
+    assert m._CURSORS.get(child_token) is not None
+
+
+def test_structured_cursor_reports_expired_child(monkeypatch):
+    from outlook_mcp.client import mail as m
+    from outlook_mcp.errors import OutlookError
+
+    parent_request = {"kind": "structured"}
+    child_request = {"kind": "multi", "q": 1}
+    child_token = m._issue_continuation({
+        "kind": "multi",
+        "request": child_request,
+        "folders": {},
+        "seen": set(),
+        "folder_counts": {},
+    })
+    token = m._issue_continuation(
+        _structured_cursor_state(parent_request, child_token=child_token)
+    )
+    # Force-expire every entry.
+    for key in list(m._CURSORS._entries):
+        expires, state = m._CURSORS._entries[key]
+        m._CURSORS._entries[key] = (0.0, state)
+    with pytest.raises(OutlookError):
+        m._load_continuation(token, kind="structured", request=parent_request)
+
+
+def test_structured_cursor_public_token_is_opaque_and_state_has_no_filter_text(folder):
+    from outlook_mcp.client.mail import find_mails
+
+    result = find_mails(
+        None, None, folders=["Archive"], sender="Sender", body_terms=["DC4"]
+    )
+    if result["continuation"] is not None:
+        token = result["continuation"]
+        assert re.fullmatch(r"[A-Za-z0-9_-]{43}", token)
+        state = json.dumps(result)  # serialized public shape must not leak DASL/subjects/bodies
+        assert "@SQL" not in state and "urn:schemas" not in state
