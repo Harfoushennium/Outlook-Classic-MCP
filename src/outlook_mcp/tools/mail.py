@@ -170,6 +170,139 @@ def register(mcp, bridge) -> None:
         return ui_result(format_response(data, response_format), data)
 
     @mcp.tool(
+        name="outlook_find_mails",
+        annotations={
+            "title": "Find Outlook mails with structured filters",
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
+        meta=ui_meta("mail-list"),
+        structured_output=False,
+    )
+    @safe_call
+    async def outlook_find_mails(
+        folders: Annotated[
+            list[Annotated[str, Field(min_length=1, max_length=512)]],
+            Field(
+                min_length=1,
+                max_length=4,
+                description="Up to 4 folders, searched serially in this order.",
+            ),
+        ],
+        sender: Annotated[
+            Optional[str],
+            Field(
+                max_length=256,
+                description=(
+                    "Actual sender display name or address substring. Use ONLY "
+                    "when the user says from/by/sent by — never for a person "
+                    "merely mentioned in the message content."
+                ),
+            ),
+        ] = None,
+        content_terms: Annotated[
+            Optional[list[Annotated[str, Field(min_length=1, max_length=256)]]],
+            Field(
+                max_length=8,
+                description="Every term must appear in subject OR plain-text body.",
+            ),
+        ] = None,
+        subject_terms: Annotated[
+            Optional[list[Annotated[str, Field(min_length=1, max_length=256)]]],
+            Field(max_length=8, description="Every term must appear in the subject."),
+        ] = None,
+        body_terms: Annotated[
+            Optional[list[Annotated[str, Field(min_length=1, max_length=256)]]],
+            Field(
+                max_length=8,
+                description="Every term must appear in the plain-text body.",
+            ),
+        ] = None,
+        since: Annotated[Optional[str], Field(description="ISO-8601 inclusive lower bound.")] = None,
+        until: Annotated[Optional[str], Field(description="ISO-8601 inclusive upper bound.")] = None,
+        limit: Annotated[int, Field(ge=1, le=100)] = 25,
+        continuation: Annotated[Optional[str], Field(description="Opaque token from a partial search.")] = None,
+        response_format: Annotated[str, Field(description="'markdown' or 'json'.")] = "json",
+    ) -> CallToolResult:
+        """Field-aware mail search across multiple folders in one call.
+
+        Prefer this over repeated keyword searches: combine an actual sender
+        with distinctive body/subject terms (document numbers, directives).
+        All supplied filters are ANDed. Continue paging with the opaque
+        `continuation` token until `complete=true` before claiming exhaustive
+        coverage.
+        """
+        data = await bridge.call(
+            mail_client.find_mails,
+            folders=folders,
+            sender=sender,
+            content_terms=content_terms,
+            subject_terms=subject_terms,
+            body_terms=body_terms,
+            since=since,
+            until=until,
+            limit=limit,
+            continuation=continuation,
+        )
+        return ui_result(format_response(data, response_format), data)
+
+    @mcp.tool(
+        name="outlook_get_mails",
+        annotations={
+            "title": "Get full Outlook mails in batch",
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
+        meta=ui_meta("mail-view"),
+        structured_output=False,
+    )
+    @safe_call
+    async def outlook_get_mails(
+        entry_ids: Annotated[
+            list[Annotated[str, Field(min_length=1)]],
+            Field(
+                min_length=1,
+                max_length=8,
+                description="1-8 unique EntryIDs, returned in request order.",
+            ),
+        ],
+        include_body: Annotated[bool, Field(description="Include plain-text bodies.")] = True,
+        include_html: Annotated[
+            bool,
+            Field(
+                description=(
+                    "Also include raw HTML bodies. Off by default — usually "
+                    "huge and rarely needed."
+                ),
+            ),
+        ] = False,
+        max_body_chars: Annotated[
+            int,
+            Field(ge=0, description="Truncate each body beyond this many chars (0 = no limit)."),
+        ] = 10000,
+        response_format: Annotated[str, Field(description="'markdown' or 'json'.")] = "json",
+    ) -> CallToolResult:
+        """Fetch full bodies/headers for several mails in ONE call.
+
+        Use after ranking candidates — do not batch every search result
+        blindly (max 8). If any material item reports body_truncated=true or
+        appears in errors, fetch it separately with a larger max_body_chars
+        before summarizing.
+        """
+        data = await bridge.call(
+            mail_client.get_mails,
+            entry_ids=entry_ids,
+            include_body=include_body,
+            include_html=include_html,
+            max_body_chars=max_body_chars,
+        )
+        return ui_result(format_response(data, response_format), data)
+
+    @mcp.tool(
         name="outlook_get_mail",
         annotations={
             "title": "Get full Outlook mail",
