@@ -969,3 +969,186 @@ def test_structured_cursor_public_token_is_opaque_and_state_has_no_filter_text(f
         assert re.fullmatch(r"[A-Za-z0-9_-]{43}", token)
         state = json.dumps(result)  # serialized public shape must not leak DASL/subjects/bodies
         assert "@SQL" not in state and "urn:schemas" not in state
+
+
+# ---------------------------------------------------------------------------
+# find_mails() orchestration
+# ---------------------------------------------------------------------------
+
+def _structured_page(items, complete=True, examined=None):
+    return {
+        "query": "@SQL=...",
+        "scope": "dasl",
+        "folders_searched": ["Archive"],
+        "folder_counts": {"Archive": len(items)},
+        "folder_coverage": {"Archive": {"complete": complete}},
+        "count": len(items),
+        "items": items,
+        "complete": complete,
+        "has_more": not complete,
+        "continuation": None if complete else "childtoken" + "x" * 32,
+        "candidates_examined": examined if examined is not None else len(items),
+    }
+
+
+def test_find_mails_uses_indexed_dasl_and_returns_structured_metadata(monkeypatch):
+    from outlook_mcp.client import mail as m
+
+    calls = []
+
+    def fake_multi(outlook, namespace, *, query, folders, scope, **kwargs):
+        calls.append({"query": query, "folders": folders, "scope": scope})
+        return _structured_page([{"entry_id": "e1", "received": "2026-08-05T12:51:22+04:00"}])
+
+    monkeypatch.setattr(m, "search_mails_multi", fake_multi)
+    result = m.find_mails(
+        None, None,
+        folders=["Inbox", "mohamed.harfoush@nmdc-group.com/Archive"],
+        sender="Rohit",
+        body_terms=["directions", "procedures"],
+    )
+    assert len(calls) == 1
+    assert calls[0]["scope"] == "dasl"
+    q = calls[0]["query"]
+    assert q.startswith("@SQL=")
+    assert "fromname" in q and "0x5D02001F" in q
+    assert "ci_phrasematch" in q
+    assert result["search_strategy"] == "indexed"
+    assert result["filters"]["sender"] == "Rohit"
+    assert result["filters"]["body"] == ["directions", "procedures"]
+    assert isinstance(result["elapsed_ms"], float)
+    serialized = json.dumps(result)
+    assert "@SQL" not in serialized
+
+
+def test_find_mails_falls_back_to_like_on_restriction_failure(monkeypatch):
+    from outlook_mcp.client import mail as m
+
+    calls = []
+
+    def fake_multi(outlook, namespace, *, query, folders, scope, **kwargs):
+        calls.append(query)
+        if "ci_phrasematch" in query:
+            raise m.OutlookError("Restriction failed: content index unavailable")
+        return _structured_page([{"entry_id": "e2", "received": "2026-08-05T00:00:00+04:00"}])
+
+    monkeypatch.setattr(m, "search_mails_multi", fake_multi)
+    result = m.find_mails(None, None, folders=["Archive"], content_terms=["DC4"])
+    assert len(calls) == 2
+    assert "LIKE" in calls[1] and "ci_phrasematch" not in calls[1]
+    assert result["search_strategy"] == "like"
+    assert [item["entry_id"] for item in result["items"]] == ["e2"]
+    # continuation wrapper must pin the fallback strategy
+    if result["continuation"]:
+        state = m._CURSORS.get(result["continuation"])
+        assert state["strategy"] == "like"
+
+
+def test_find_mails_does_not_fallback_on_request_validation_error(monkeypatch):
+    from outlook_mcp.client import mail as m
+
+    def fake_multi(outlook, namespace, **kwargs):
+        raise ValueError("unexpected internal bug")
+
+    monkeypatch.setattr(m, "search_mails_multi", fake_multi)
+    with pytest.raises(ValueError):
+        m.find_mails(None, None, folders=["Archive"], content_terms=["x"])
+
+
+def test_find_mails_continuation_reuses_stored_strategy_and_child(monkeypatch):
+    from outlook_mcp.client import mail as m
+
+    request = m._structured_search_fingerprint(
+        folders=["archive"],
+        sender="rohit",
+        content_terms=None,
+        subject_terms=None,
+        body_terms=["directions"],
+        since=None, until=None, limit=25, candidate_page_size=200,
+    )
+    child_token = m._issue_continuation({
+        "kind": "multi",
+        "request": {"q": 1},
+        "folders": {},
+        "seen": set(),
+        "folder_counts": {},
+    })
+    parent_token = m._issue_continuation({
+        "kind": "structured",
+        "request": request,
+        "strategy": "like",
+        "child_token": child_token,
+    })
+    seen_queries = []
+
+    def fake_multi(outlook, namespace, *, query, folders, scope, continuation=None, **kwargs):
+        seen_queries.append((query, continuation))
+        return _structured_page([])
+
+    monkeypatch.setattr(m, "search_mails_multi", fake_multi)
+    result = m.find_mails(
+        None, None,
+        folders=["archive"],
+        sender="rohit",
+        body_terms=["directions"],
+        continuation=parent_token,
+    )
+    assert result["search_strategy"] == "like"
+    assert seen_queries, "expected child call with LIKE DASL"
+    query, continuation = seen_queries[0]
+    assert "LIKE" in query
+    assert continuation == child_token
+
+
+def test_find_mails_requires_filters():
+    from outlook_mcp.client import mail as m
+    from outlook_mcp.errors import OutlookError
+
+    with pytest.raises(OutlookError):
+        m.find_mails(None, None, folders=["inbox"])
+
+
+def test_find_mails_candidate_reduction_regression_fixture(monkeypatch):
+    """Live-benchmark regression: sender-aware search must keep only true matches."""
+    from outlook_mcp.client import mail as m
+
+    # Modeled on live Archive data: 29 candidates mention directions/procedures
+    # in thread bodies; only 4 are genuinely from Rohit.
+    rohit_ids = [f"rohit-{i}" for i in range(4)]
+
+    def fake_multi(outlook, namespace, *, query, folders, scope, **kwargs):
+        if "fromname" in query:
+            return _structured_page(
+                [{"entry_id": eid, "received": f"2026-08-0{i+1}T00:00:00+04:00"}
+                 for i, eid in enumerate(rohit_ids)],
+                examined=4,
+            )
+        # Legacy keyword path would examine 29 candidates.
+        return _structured_page(
+            [{"entry_id": f"any-{i}", "received": f"2026-07-{28-i:02d}T00:00:00+04:00"}
+             for i in range(11)],
+            examined=29,
+        )
+
+    monkeypatch.setattr(m, "search_mails_multi", fake_multi)
+    structured = m.find_mails(
+        None, None, folders=["Archive"], sender="Rohit",
+        body_terms=["directions", "procedures"],
+    )
+    assert structured["candidates_examined"] <= 29 / 2
+    assert {item["entry_id"] for item in structured["items"]} == set(rohit_ids)
+
+
+def test_search_mails_multi_reports_total_elapsed_ms(monkeypatch):
+    from outlook_mcp.client import mail as m
+
+    monkeypatch.setattr(
+        m, "search_mails",
+        lambda *a, **k: {
+            "items": [], "complete": True, "has_more": False, "continuation": None,
+            "candidates_examined": 0, "candidate_count": 0,
+            "folder": k.get("folder", "?"),
+        },
+    )
+    result = m.search_mails_multi(None, None, query="alpha", folders=["Inbox"])
+    assert isinstance(result.get("elapsed_ms"), float)

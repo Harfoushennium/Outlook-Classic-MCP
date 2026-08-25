@@ -836,6 +836,7 @@ def search_mails_multi(
     normalized, folders = _normalize_folder_specs(folders)
     if candidate_page_size < 1:
         raise OutlookError("candidate_page_size must be at least 1.")
+    started_at = time.monotonic()
     per_folder_candidate_page_size = max(1, candidate_page_size // len(normalized))
     normalized_scope = scope.lower()
     request = {
@@ -980,6 +981,147 @@ def search_mails_multi(
         "has_more": not complete,
         "continuation": next_token,
         "candidates_examined": candidates_examined,
+        "elapsed_ms": round((time.monotonic() - started_at) * 1000, 3),
+    }
+
+
+def find_mails(
+    outlook: Any,
+    namespace: Any,
+    *,
+    folders: list[str],
+    sender: str | None = None,
+    content_terms: list[str] | None = None,
+    subject_terms: list[str] | None = None,
+    body_terms: list[str] | None = None,
+    since: str | None = None,
+    until: str | None = None,
+    limit: int = 25,
+    continuation: str | None = None,
+    candidate_page_size: int = 200,
+) -> dict[str, Any]:
+    """Field-aware multi-folder search with lossless indexed/LIKE strategy.
+
+    Compiles validated structured filters into one safe DASL restriction and
+    delegates to :func:`search_mails_multi` (serial COM, opaque continuations).
+    If the Outlook content index is unavailable, retries once with an
+    equivalent LIKE restriction; the chosen strategy is pinned inside the
+    continuation so pages stay consistent.
+    """
+    started_at = time.monotonic()
+    groups = _structured_filter_groups(
+        sender=sender,
+        content_terms=content_terms,
+        subject_terms=subject_terms,
+        body_terms=body_terms,
+    )
+    normalized_folders, _ = _normalize_folder_specs(folders)
+    request = _structured_search_fingerprint(
+        folders=folders,
+        sender=sender,
+        content_terms=content_terms,
+        subject_terms=subject_terms,
+        body_terms=body_terms,
+        since=since,
+        until=until,
+        limit=limit,
+        candidate_page_size=candidate_page_size,
+    )
+
+    state = (
+        _load_continuation(continuation, kind="structured", request=request)
+        if continuation
+        else None
+    )
+
+    def run_child(dasl_query: str, child_token: str | None) -> dict[str, Any]:
+        return search_mails_multi(
+            outlook,
+            namespace,
+            query=dasl_query,
+            folders=normalized_folders,
+            scope="dasl",
+            since=since,
+            until=until,
+            limit=limit,
+            continuation=child_token,
+            candidate_page_size=candidate_page_size,
+        )
+
+    if state:
+        # Resume exactly where the previous call stopped, reusing the pinned
+        # strategy so the child cursor fingerprint stays valid.
+        strategy = state["strategy"]
+        child_token = state["child_token"]
+        dasl_query = _build_structured_mail_dasl(
+            sender=groups["sender"][0] if groups["sender"] else None,
+            content_terms=groups["content"],
+            subject_terms=groups["subject"],
+            body_terms=groups["body"],
+            indexed=(strategy == "indexed"),
+        )
+        result = run_child(dasl_query, child_token)
+        result_strategy = strategy
+    else:
+        try:
+            dasl_query = _build_structured_mail_dasl(
+                sender=groups["sender"][0] if groups["sender"] else None,
+                content_terms=groups["content"],
+                subject_terms=groups["subject"],
+                body_terms=groups["body"],
+                indexed=True,
+            )
+            result = run_child(dasl_query, None)
+            result_strategy = "indexed"
+        except Exception as exc:  # noqa: BLE001 - COM/content-index availability varies
+            if not isinstance(exc, OutlookError):
+                raise
+            logger.info(
+                "Indexed structured mail search unavailable; falling back to LIKE: %s",
+                exc,
+            )
+            fallback_query = _build_structured_mail_dasl(
+                sender=groups["sender"][0] if groups["sender"] else None,
+                content_terms=groups["content"],
+                subject_terms=groups["subject"],
+                body_terms=groups["body"],
+                indexed=False,
+            )
+            result = run_child(fallback_query, None)
+            result_strategy = "like"
+
+    elapsed_ms = round((time.monotonic() - started_at) * 1000, 3)
+    next_token = None
+    if not result["complete"]:
+        next_token = _issue_continuation(
+            {
+                "kind": "structured",
+                "request": request,
+                "strategy": result_strategy,
+                "child_token": result.get("continuation"),
+            }
+        )
+
+    filters: dict[str, Any] = {}
+    if groups["sender"]:
+        filters["sender"] = groups["sender"][0]
+    for key in ("content", "subject", "body"):
+        if groups[key]:
+            filters[key] = list(groups[key])
+
+    return {
+        "filters": filters,
+        "search_strategy": result_strategy,
+        "folders_searched": result.get("folders_searched", []),
+        "folder_counts": result.get("folder_counts", {}),
+        "folder_coverage": result.get("folder_coverage", {}),
+        "count": result["count"],
+        "items": result["items"],
+        "complete": result["complete"],
+        "has_more": result["has_more"],
+        "continuation": next_token,
+        "candidates_examined": result["candidates_examined"],
+        "elapsed_ms": elapsed_ms,
     }
 
 
