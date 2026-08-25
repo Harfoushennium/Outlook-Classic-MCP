@@ -24,6 +24,12 @@ All datetimes the integration returns are in the **user's local timezone with an
 
 `outlook_search_mails` matches items containing **all** the query words in any order — not the exact phrase, and not fuzzy. If a multi-word query misses, drop to the one or two most distinctive words. It searches one folder; use `outlook_search_mails_multi` for Archive plus other relevant folders and follow continuation pages until `complete=true`.
 
+**Better:** when the request names an actual sender plus topic, use `outlook_find_mails` with `sender=` (real sender only — never someone quoted in the body) plus 2–4 `body_terms`/`subject_terms`. Names inside quoted thread text create false positives in keyword search; the structured sender filter eliminates them.
+
+## find_mails returned zero results
+
+The sender filter is the most likely over-selection: only fill it when the user explicitly says from/by/sent by. If uncertain, drop `sender` and keep content terms, or fall back to legacy keyword search. Broaden one field at a time; never invent a date window just to narrow results.
+
 ## Broad historical search makes Outlook appear frozen
 
 Outlook exposes one STA COM worker. Parallel searches only create a serial

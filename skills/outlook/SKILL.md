@@ -25,7 +25,7 @@ All tools are prefixed `outlook_`. Memorize the categories; consult `references/
 
 | Category       | Tools |
 | -------------- | ----- |
-| Mail           | `list_mails`, `search_mails`, `search_mails_multi`, `get_mail`, `send_mail`, `reply_mail`, `forward_mail`, `move_mail`, `delete_mail`, `mark_mail`, `save_attachments` |
+| Mail           | `list_mails`, `search_mails`, `search_mails_multi`, `find_mails`, `get_mail`, `get_mails`, `send_mail`, `reply_mail`, `forward_mail`, `move_mail`, `delete_mail`, `mark_mail`, `save_attachments` |
 | Folders        | `list_folders`, `create_folder` |
 | Calendar       | `list_events`, `get_event`, `create_event`, `update_event`, `delete_event`, `respond_event` |
 | Contacts       | `list_contacts`, `search_contacts` (incl. org directory), `get_contact`, `resolve_name` |
@@ -106,7 +106,8 @@ calls. If a call times out, do not immediately retry it—allow current work to
 clear first.
 
 1. **Identify the item.** For mail, prefer `search_mails` over `list_mails` when the user describes content (subject keyword, sender name). Include Archive for historical/exhaustive requests, and use `search_mails_multi` for Archive plus other relevant folders. Use date bounds only when supplied or established from context. Follow `continuation` until `complete=true` before claiming exhaustive coverage; `limit=100` limits displayed matches, not candidate coverage. For calendar, `list_events` with a date range. Capture `entry_id`s as you go (`response_format='json'` makes this clean).
-2. **Read the full record before editing or replying.** `get_mail` / `get_event` return the full body — list/search results only include a 200-char preview, which is not enough to write a grounded reply.
+   **Fast path — `find_mails`:** when the request names an actual sender plus topic (e.g. "Rohit's email about procedures"), prefer `outlook_find_mails` in ONE call across up to 4 folders including Archive. Pass the real sender only (`sender="Rohit"`) — never someone merely mentioned in quoted text — and 2–4 distinctive body/subject terms (document numbers, directive words). Field-aware filtering typically cuts candidates and latency by 75%+ versus keyword search. Continue opaque `continuation` pages until `complete=true`.
+2. **Read the full record before editing or replying.** `get_mail` / `get_event` return the full body — list/search results only include a 200-char preview, which is not enough to write a grounded reply. For several selected messages, batch them with `outlook_get_mails` (1–8 EntryIDs, one call) instead of repeated `get_mail` calls; per-item failures appear in `errors` and any `body_truncated=true` item needs a refetch with a larger `max_body_chars`.
 3. **Confirm destructive or outbound actions** unless explicitly authorized. State the verb, recipients, and key fields. For replies, show the user the body you're about to send, or save it as a draft and tell them where to find it.
 4. **Act, then report briefly.** "Sent — replied-all to 'Re: Q3 budget' with the revised numbers." Don't echo raw JSON unless asked.
 
