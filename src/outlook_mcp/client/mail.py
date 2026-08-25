@@ -1142,6 +1142,60 @@ def get_mail(
     )
 
 
+def get_mails(
+    outlook: Any,
+    namespace: Any,
+    *,
+    entry_ids: list[str],
+    include_body: bool = True,
+    include_html: bool = False,
+    max_body_chars: int = 10000,
+) -> dict[str, Any]:
+    """Fetch several full mail items serially in one bridge call.
+
+    COM stays on the single STA worker; batching saves MCP/model round
+    trips, not COM calls. Per-item failures are reported transparently in
+    ``errors`` and never silently dropped.
+    """
+    started_at = time.monotonic()
+    ids = list(entry_ids or [])
+    if not ids:
+        raise OutlookError("get_mails requires at least one entry_id.")
+    if len(ids) > 8:
+        raise OutlookError("get_mails accepts at most 8 entry_ids per call.")
+    if len(set(ids)) != len(ids):
+        raise OutlookError("get_mails requires unique entry_ids.")
+
+    items: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = []
+    for index, entry_id in enumerate(ids):
+        try:
+            item = _mail_full(
+                get_item_by_id(namespace, entry_id),
+                include_body=include_body,
+                include_html=include_html,
+                max_body_chars=max_body_chars,
+            )
+            items.append(item)
+        except Exception as exc:  # noqa: BLE001 - report per-item, keep the rest
+            logger.info("Batched mail read failed for index %s: %s", index, exc)
+            errors.append(
+                {
+                    "index": index,
+                    "entry_id": str(entry_id),
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
+            )
+    return {
+        "requested_count": len(ids),
+        "count": len(items),
+        "items": items,
+        "errors": errors,
+        "complete": not errors,
+        "elapsed_ms": round((time.monotonic() - started_at) * 1000, 3),
+    }
+
+
 def send_mail(
     outlook: Any,
     namespace: Any,
