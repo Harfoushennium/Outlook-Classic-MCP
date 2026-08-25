@@ -718,3 +718,134 @@ def test_multi_folder_waits_when_a_folder_has_no_buffered_head(monkeypatch):
         output.extend(item["entry_id"] for item in page["items"])
         continuation = page["continuation"]
     assert output == ["inbox", "archive"]
+
+
+# ---------------------------------------------------------------------------
+# Structured field-aware filters (outlook_find_mails)
+# ---------------------------------------------------------------------------
+
+def test_structured_filter_normalization_rejects_invalid_values():
+    from outlook_mcp.client.mail import _normalize_filter_values
+    from outlook_mcp.errors import OutlookError
+
+    assert _normalize_filter_values([" Alpha ", "beta"], field_name="body_terms") == ("Alpha", "beta")
+    with pytest.raises(OutlookError):
+        _normalize_filter_values([], field_name="body_terms")
+    with pytest.raises(OutlookError):
+        _normalize_filter_values(["   "], field_name="body_terms")
+    with pytest.raises(OutlookError):
+        _normalize_filter_values([str(i) for i in range(9)], field_name="body_terms")
+    with pytest.raises(OutlookError):
+        _normalize_filter_values(["x" * 257], field_name="body_terms")
+
+
+def test_structured_dasl_sender_content_and_body_groups():
+    from outlook_mcp.client.mail import _build_structured_mail_dasl
+
+    dasl = _build_structured_mail_dasl(
+        sender="Rohit",
+        content_terms=("procedures",),
+        subject_terms=(),
+        body_terms=("directions", "procedures"),
+        indexed=True,
+    )
+    assert "fromname" in dasl and "fromemail" in dasl and "0x5D02001F" in dasl
+    # three top-level groups: sender, content, body (inner ANDs live inside groups)
+    assert dasl.count(") AND (") == 2
+    # body group must require both terms
+    body_group = [part for part in dasl.split(") AND (") if "directions" in part][0]
+    assert body_group.count("textdescription") == 2
+    # content term must match subject OR body
+    content_part = [part for part in dasl.split(") AND (") if "procedures" in part]
+    assert any("subject" in p and "textdescription" in p for p in content_part)
+
+
+def test_structured_dasl_subject_only_group_uses_indexed_operator():
+    from outlook_mcp.client.mail import _build_structured_mail_dasl
+
+    dasl = _build_structured_mail_dasl(
+        sender=None,
+        content_terms=(),
+        subject_terms=("P2642",),
+        body_terms=(),
+        indexed=True,
+    )
+    assert "ci_phrasematch 'P2642'" in dasl
+    assert "LIKE" not in dasl
+
+
+def test_structured_dasl_fallback_uses_like_operators():
+    from outlook_mcp.client.mail import _build_structured_mail_dasl
+
+    indexed = _build_structured_mail_dasl(
+        sender=None, content_terms=("alpha",), subject_terms=(), body_terms=(), indexed=True
+    )
+    fallback = _build_structured_mail_dasl(
+        sender=None, content_terms=("alpha",), subject_terms=(), body_terms=(), indexed=False
+    )
+    assert "ci_phrasematch" in indexed and "ci_phrasematch" not in fallback
+    assert "LIKE" in fallback
+
+
+def test_structured_dasl_escapes_quotes_via_safe_dasl():
+    from outlook_mcp.client.mail import _build_structured_mail_dasl, safe_dasl
+
+    value = "o'brien doc"
+    dasl = _build_structured_mail_dasl(
+        sender=value, content_terms=(), subject_terms=(), body_terms=(), indexed=False
+    )
+    assert safe_dasl(value) in dasl
+    assert "o''brien" in dasl
+
+
+def test_structured_dasl_requires_at_least_one_group():
+    from outlook_mcp.client.mail import _build_structured_mail_dasl
+    from outlook_mcp.errors import OutlookError
+
+    with pytest.raises(OutlookError):
+        _build_structured_mail_dasl(
+            sender=None, content_terms=(), subject_terms=(), body_terms=(), indexed=True
+        )
+
+
+def test_structured_request_fingerprint_is_order_insensitive():
+    from outlook_mcp.client.mail import _structured_search_fingerprint
+
+    a = _structured_search_fingerprint(
+        folders=["Inbox", "Archive"],
+        sender="rohit",
+        content_terms=["procedures"],
+        subject_terms=[],
+        body_terms=["directions", "procedures"],
+        since=None,
+        until=None,
+        limit=25,
+        candidate_page_size=200,
+    )
+    b = _structured_search_fingerprint(
+        folders=["archive", "inbox"],
+        sender="ROHIT",
+        content_terms=["PROCEDURES"],
+        subject_terms=[],
+        body_terms=["procedures", "DIRECTIONS"],
+        since=None,
+        until=None,
+        limit=25,
+        candidate_page_size=200,
+    )
+    assert a == b
+
+
+def test_structured_result_metadata_hides_raw_dasl(folder):
+    from outlook_mcp.client.mail import find_mails
+
+    result = find_mails(
+        None, None,
+        folders=["Archive"],
+        sender="Sender",
+        body_terms=["DC4"],
+    )
+    serialized = json.dumps(result)
+    assert "@SQL=" not in serialized
+    assert "urn:schemas" not in serialized
+    assert result["filters"]["sender"] == "Sender"

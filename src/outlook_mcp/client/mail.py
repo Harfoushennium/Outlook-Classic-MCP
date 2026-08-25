@@ -136,6 +136,169 @@ def _search_restrict_expression(word: str, scope: str, *, indexed: bool = True) 
     )
 
 
+def _normalize_filter_values(
+    values: list[str] | None,
+    *,
+    field_name: str,
+    max_items: int = 8,
+    max_chars: int = 256,
+) -> tuple[str, ...]:
+    """Validate one structured-filter value list before any COM work."""
+    if values is None:
+        return ()
+    cleaned = [str(value).strip() for value in values]
+    if not cleaned:
+        raise OutlookError(
+            f"Structured filter '{field_name}' must contain at least one value."
+        )
+    for value in cleaned:
+        if not value:
+            raise OutlookError(
+                f"Structured filter '{field_name}' must not contain blank values."
+            )
+        if len(value) > max_chars:
+            raise OutlookError(
+                f"Structured filter '{field_name}' value exceeds {max_chars} characters."
+            )
+    if len(cleaned) > max_items:
+        raise OutlookError(
+            f"Structured filter '{field_name}' accepts at most {max_items} values."
+        )
+    return tuple(cleaned)
+
+
+def _structured_filter_groups(
+    *,
+    sender: str | None,
+    content_terms: list[str] | None,
+    subject_terms: list[str] | None,
+    body_terms: list[str] | None,
+) -> dict[str, tuple[str, ...]]:
+    """Normalize all structured filter lists; at least one group is required."""
+    def _clean(values: list[str] | None) -> list[str] | None:
+        return values if values else None
+
+    groups = {
+        "sender": ((sender.strip(),) if sender and sender.strip() else ()),
+        "content": _normalize_filter_values(_clean(content_terms), field_name="content_terms"),
+        "subject": _normalize_filter_values(_clean(subject_terms), field_name="subject_terms"),
+        "body": _normalize_filter_values(_clean(body_terms), field_name="body_terms"),
+    }
+    if not any(groups.values()):
+        raise OutlookError(
+            "At least one of sender, content_terms, subject_terms, or "
+            "body_terms must be provided."
+        )
+    return groups
+
+
+def _sender_dasl_clause(value: str) -> str:
+    esc = safe_dasl(value)
+    # Sender properties are not consistently content-indexed (Exchange
+    # distinguished names), so always use LIKE like the legacy 'from' scope.
+    return (
+        f'("urn:schemas:httpmail:fromemail" LIKE \'%{esc}%\' OR '
+        f'"urn:schemas:httpmail:fromname" LIKE \'%{esc}%\' OR '
+        f'"{SMTP_PROPTAG}" LIKE \'%{esc}%\')'
+    )
+
+
+def _term_dasl_clause(urn: str, value: str, *, indexed: bool) -> str:
+    operator = (
+        f"ci_phrasematch '{safe_dasl(value)}'"
+        if indexed
+        else f"LIKE '%{safe_dasl(value)}%'"
+    )
+    return f'"{urn}" {operator}'
+
+
+def _build_structured_mail_dasl(
+    *,
+    sender: str | None,
+    content_terms: tuple[str, ...],
+    subject_terms: tuple[str, ...],
+    body_terms: tuple[str, ...],
+    indexed: bool,
+) -> str:
+    """Compile normalized structured filters into one safe DASL restriction.
+
+    Groups combine with AND; values within a group are each required. The
+    content group matches a term in subject OR plain-text body.
+    """
+    clauses: list[str] = []
+    if sender:
+        clauses.append(_sender_dasl_clause(sender))
+    if content_terms:
+        per_term = [
+            "("
+            + " OR ".join(
+                [
+                    _term_dasl_clause("urn:schemas:httpmail:subject", term, indexed=indexed),
+                    _term_dasl_clause(
+                        "urn:schemas:httpmail:textdescription", term, indexed=indexed
+                    ),
+                ]
+            )
+            + ")"
+            for term in content_terms
+        ]
+        clauses.append("(" + " AND ".join(per_term) + ")")
+    if subject_terms:
+        per_term = [
+            _term_dasl_clause("urn:schemas:httpmail:subject", term, indexed=indexed)
+            for term in subject_terms
+        ]
+        clauses.append("(" + " AND ".join(per_term) + ")")
+    if body_terms:
+        per_term = [
+            _term_dasl_clause("urn:schemas:httpmail:textdescription", term, indexed=indexed)
+            for term in body_terms
+        ]
+        clauses.append("(" + " AND ".join(per_term) + ")")
+    if not clauses:
+        raise OutlookError(
+            "At least one of sender, content_terms, subject_terms, or "
+            "body_terms must be provided."
+        )
+    if len(clauses) == 1:
+        return "@SQL=" + clauses[0]
+    return "@SQL=(" + " AND ".join(clauses) + ")"
+
+
+def _structured_search_fingerprint(
+    *,
+    folders: list[str],
+    sender: str | None,
+    content_terms: list[str] | None,
+    subject_terms: list[str] | None,
+    body_terms: list[str] | None,
+    since: str | None,
+    until: str | None,
+    limit: int,
+    candidate_page_size: int,
+) -> dict[str, Any]:
+    """Deterministic request identity for structured search continuations."""
+    groups = _structured_filter_groups(
+        sender=sender,
+        content_terms=content_terms,
+        subject_terms=subject_terms,
+        body_terms=body_terms,
+    )
+    normalized_folders, _ = _normalize_folder_specs(folders)
+    return {
+        "kind": "structured",
+        "folders": sorted(normalized_folders),
+        "sender": sorted(word.lower() for word in groups["sender"]),
+        "content": sorted(word.lower() for word in groups["content"]),
+        "subject": sorted(word.lower() for word in groups["subject"]),
+        "body": sorted(word.lower() for word in groups["body"]),
+        "since": to_iso(from_iso(since)),
+        "until": to_iso(from_iso(until)),
+        "limit": limit,
+        "candidate_page_size": candidate_page_size,
+    }
+
+
 def choose_rarest_anchor(items: Any, words: list[str], scope: str) -> SearchAnchor:
     """Choose a selective anchor without issuing extra Outlook Count queries.
 
