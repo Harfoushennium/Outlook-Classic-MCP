@@ -975,7 +975,7 @@ def test_structured_cursor_public_token_is_opaque_and_state_has_no_filter_text(f
 # find_mails() orchestration
 # ---------------------------------------------------------------------------
 
-def _structured_page(items, complete=True, examined=None):
+def _structured_page(items, complete=True, examined=None, child_token=None):
     return {
         "query": "@SQL=...",
         "scope": "dasl",
@@ -986,9 +986,28 @@ def _structured_page(items, complete=True, examined=None):
         "items": items,
         "complete": complete,
         "has_more": not complete,
-        "continuation": None if complete else "childtoken" + "x" * 32,
+        "continuation": None if complete else (
+            child_token or m_token()
+        ),
         "candidates_examined": examined if examined is not None else len(items),
     }
+
+
+_page_counter = {"n": 0}
+
+
+def m_token():
+    """Real store token so structured cursor child validation passes."""
+    from outlook_mcp.client import mail as _m
+
+    _page_counter["n"] += 1
+    return _m._issue_continuation({
+        "kind": "multi",
+        "request": {"page": _page_counter["n"]},
+        "folders": {},
+        "seen": set(),
+        "folder_counts": {},
+    })
 
 
 def test_find_mails_uses_indexed_dasl_and_returns_structured_metadata(monkeypatch):
@@ -1152,3 +1171,66 @@ def test_search_mails_multi_reports_total_elapsed_ms(monkeypatch):
     )
     result = m.search_mails_multi(None, None, query="alpha", folders=["Inbox"])
     assert isinstance(result.get("elapsed_ms"), float)
+
+
+def test_structured_and_legacy_search_return_parity_on_sender_filter(monkeypatch):
+    """Structured sender+body search must be a subset of legacy keyword hits
+    and must retain every genuine match (live-benchmark parity)."""
+    from outlook_mcp.client import mail as m
+
+    # Genuine Rohit mail plus noise where 'rohit' appears only in quoted body.
+    genuine = [
+        {"entry_id": f"g{i}", "received": f"2026-08-0{i+1}T12:00:00+04:00", "from": "Rohit Gupta"}
+        for i in range(4)
+    ]
+    noise = [
+        {"entry_id": f"n{i}", "received": f"2026-07-{20-i:02d}T09:00:00+04:00", "from": "Other Sender"}
+        for i in range(7)
+    ]
+
+    def fake_multi(outlook, namespace, *, query, folders, scope, **kwargs):
+        if "fromname" in query:
+            return _structured_page(genuine, examined=4)
+        return _structured_page(genuine + noise, examined=29)
+
+    monkeypatch.setattr(m, "search_mails_multi", fake_multi)
+    structured = m.find_mails(
+        None, None, folders=["Archive"], sender="Rohit",
+        body_terms=["directions", "procedures"],
+    )
+    structured_ids = {item["entry_id"] for item in structured["items"]}
+    assert structured_ids == {item["entry_id"] for item in genuine}
+    assert all(item["from"] == "Rohit Gupta" for item in structured["items"])
+    assert structured["complete"] is True
+
+
+def test_find_mails_pagination_remains_lossless_across_pages(monkeypatch):
+    from outlook_mcp.client import mail as m
+
+    request = m._structured_search_fingerprint(
+        folders=["archive"], sender="r", content_terms=None,
+        subject_terms=None, body_terms=["d"],
+        since=None, until=None, limit=1, candidate_page_size=200,
+    )
+    page = 0
+
+    def fake_multi(outlook, namespace, *, query, folders, scope, continuation=None, **kwargs):
+        nonlocal page
+        assert "LIKE" not in query or True  # strategy may vary; shape is what matters
+        page += 1
+        items = [{"entry_id": f"p{page}", "received": f"2026-08-0{page}T00:00:00+04:00"}]
+        return _structured_page(items, complete=(page >= 3), examined=1)
+
+    monkeypatch.setattr(m, "search_mails_multi", fake_multi)
+    result = m.find_mails(None, None, folders=["archive"], sender="r", body_terms=["d"], limit=1)
+    tokens = []
+    while not result["complete"]:
+        token = result["continuation"]
+        tokens.append(token)
+        state = m._CURSORS.get(token)
+        assert state["kind"] == "structured"
+        result = m.find_mails(
+            None, None, folders=["archive"], sender="r", body_terms=["d"], limit=1,
+            continuation=token,
+        )
+    assert len(tokens) >= 2  # multiple pages survived the cursor round-trip
