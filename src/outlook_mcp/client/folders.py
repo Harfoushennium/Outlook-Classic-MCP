@@ -37,6 +37,15 @@ def resolve_folder(namespace: Any, folder: str | None) -> Any:
     key = folder.strip().lower()
     if key in DEFAULT_FOLDER_MAP:
         return namespace.GetDefaultFolder(DEFAULT_FOLDER_MAP[key])
+    # Multi-folder search canonicalizes well-known aliases to
+    # "default:<olFolderId>" to dedupe aliases like deleted/trash. Resolve
+    # that form back through GetDefaultFolder here.
+    if key.startswith("default:"):
+        try:
+            folder_enum = int(key.split(":", 1)[1])
+        except ValueError:
+            raise OutlookError(f"Invalid default-folder spec: '{folder}'")
+        return namespace.GetDefaultFolder(folder_enum)
 
     segments = [s for s in folder.replace("\\", "/").split("/") if s]
     if not segments:
