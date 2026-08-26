@@ -54,6 +54,22 @@ if %errorlevel% neq 0 (
     echo [1/5] uv is already installed.
 )
 
+REM ---- Detect a broken (copied-from-another-PC) venv and rebuild ----
+if exist "%PYTHON_EXE%" (
+    "%PYTHON_EXE%" -c "import outlook_mcp, win32com.client" >nul 2>nul
+    if !errorlevel! neq 0 (
+        echo [warn] Existing .venv is broken - likely copied from another PC.
+        echo        uv trampoline launchers are bound to the source machine's Python.
+        set /p REBUILD="Delete and rebuild .venv now? (Y/n): "
+        if /i "!REBUILD!"=="n" (
+            echo [error] Cannot continue with a broken venv. Aborting.
+            pause
+            exit /b 1
+        )
+        rmdir /s /q "%VENV_DIR%"
+    )
+)
+
 REM ---- Create venv with Python 3.11 ----
 echo [2/5] Creating virtual environment (Python 3.11) ...
 cd /d "%INSTALL_DIR%"

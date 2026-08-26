@@ -43,12 +43,35 @@ def find_uv() -> Path:
     )
 
 
+def venv_is_healthy(venv_python: Path) -> bool:
+    """Check the venv interpreter actually runs and can import the package.
+
+    A `.venv` copied from another PC has uv-trampoline launchers that point
+    at the source machine's base Python — they exist but cannot spawn.
+    """
+    try:
+        r = subprocess.run(
+            [str(venv_python), "-c", "import outlook_mcp, win32com.client"],
+            capture_output=True, text=True, timeout=60,
+        )
+        return r.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
 def ensure_venv(root: Path) -> Path:
     venv_python = root / ".venv" / "Scripts" / "python.exe"
 
     if venv_python.exists():
-        info(f"  venv exists: {venv_python}")
-    else:
+        if not venv_is_healthy(venv_python):
+            info("  WARN: existing .venv is broken (likely copied from another PC;")
+            info("  uv trampolines are bound to the source machine's Python).")
+            info("  Deleting and recreating it...")
+            shutil.rmtree(root / ".venv", ignore_errors=True)
+        else:
+            info(f"  venv exists and is healthy: {venv_python}")
+
+    if not venv_python.exists():
         info("  Creating venv with Python 3.11...")
         uv = find_uv()
         r = run([str(uv), "venv", ".venv", "--python", "3.11"], cwd=root)
@@ -135,6 +158,21 @@ def deploy_bundles(source_bundles_dir: Path, target_bundles_dir: Path) -> None:
         info(f"  DEPLOYED: {yaml.name}")
 
 
+def verify_mcp() -> bool:
+    """Verify the registered server actually connects and exposes tools."""
+    r = run(["hermes", "mcp", "test", "outlook"])
+    output = r.stdout + r.stderr
+    if "Connected" in output and "Tools discovered" in output:
+        info("  VERIFY OK: outlook MCP connected and tools discovered.")
+        return True
+    info("  VERIFY FAILED: could not confirm the outlook MCP connection.")
+    info("  Output (tail):")
+    for line in output.strip().splitlines()[-5:]:
+        info(f"    {line}")
+    info("  Try manually: hermes mcp test outlook")
+    return False
+
+
 def configure_mcp(venv_python: Path) -> bool:
     python_path = str(venv_python)
     commands = [
@@ -201,6 +239,8 @@ def main() -> None:
         ok = configure_mcp(venv_python)
         if not ok:
             info("  Some config commands failed. You may need to run them manually.")
+        info("--- Step 5: verify MCP connection ---")
+        verify_mcp()
     else:
         info("--- Step 4: SKIPPED (--skip-config) ---")
 

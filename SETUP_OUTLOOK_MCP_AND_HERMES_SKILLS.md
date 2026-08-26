@@ -141,3 +141,48 @@ If the deploy script failed at the config step:
 1. Confirm the `hermes` CLI is on PATH (`where hermes` on Windows).
 2. Run the 4 `hermes config set` commands manually (see deploy.py source or the config section of README.md).
 3. Re-run `/reload-mcp`.
+
+---
+
+## Known pitfalls
+
+### Never copy `.venv` between PCs
+The `.venv/` folder is **machine-bound**: its `Scripts\python.exe` is a uv
+trampoline launcher that hardcodes an absolute path to the base Python of
+the PC that created it. A copied venv fails with:
+
+```
+error: uv trampoline failed to spawn Python child process
+  Caused by: entity not found (os error 2)
+```
+
+**Fix:** delete `.venv/` and re-run `deploy.py` — it recreates and reinstalls
+automatically. Since this version of `deploy.py` also health-checks an existing venv
+(`import outlook_mcp, win32com.client`) and rebuilds it when broken, this
+is usually handled for you.
+
+### Creating a clean portable copy
+Because this folder lives in OneDrive, a stale `.venv` will keep syncing
+and re-breaking on every machine. Always make portable copies with:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\make-portable.ps1 [-Destination <path>]
+```
+
+It excludes `.venv/`, `__pycache__/`, `*.egg-info/`, `.ui-preview/`,
+`.pytest_cache/`, and `.git/`.
+
+### Paths contain spaces
+This project's path contains spaces (`OneDrive - NMDC Group`, `AI PROJECTS`).
+Always quote the full path when invoking the venv python manually, e.g.:
+
+```
+"D:\...\outlook-classic-mcp\.venv\Scripts\python.exe" -m outlook_mcp
+```
+
+### Verifying the deployment
+After `deploy.py` finishes it runs `hermes mcp test outlook` itself
+(Step 5). If verification failed but config succeeded, run manually:
+
+1. `hermes mcp test outlook` — expect "✓ Connected" + "Tools discovered: 32"
+2. `/reload-mcp` inside Hermes, then try `outlook_whoami`.
