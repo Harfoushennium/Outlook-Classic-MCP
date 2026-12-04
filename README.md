@@ -4,6 +4,14 @@
 
 [Setup and usage](#original-documentation-and-technical-instructions) · [Tests](tests/) · [Security](SECURITY.md) · [Issues](https://github.com/Harfoushennium/Outlook-Classic-MCP/issues) · [Releases](https://github.com/Harfoushennium/Outlook-Classic-MCP/releases)
 
+
+## Downloads
+
+| Latest development / testing | Latest published release |
+| --- | --- |
+| [**Download development source ZIP**](https://github.com/Harfoushennium/Outlook-Classic-MCP/archive/683ee10a49a82e558770812a05edb82dcab590bc.zip) — source only; setup required | No published release found · [Release history](https://github.com/Harfoushennium/Outlook-Classic-MCP/releases) |
+
+
 > [!NOTE]
 > Documentation baseline inspected 4 December 2026. No new runtime or release acceptance is implied.
 
