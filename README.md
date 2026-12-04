@@ -1,3 +1,22 @@
+# Outlook Classic MCP
+
+**Local Windows MCP integration for classic Outlook.**
+
+[Setup and usage](#original-documentation-and-technical-instructions) · [Tests](tests/) · [Security](SECURITY.md) · [Issues](https://github.com/Harfoushennium/Outlook-Classic-MCP/issues) · [Releases](https://github.com/Harfoushennium/Outlook-Classic-MCP/releases)
+
+> [!NOTE]
+> Documentation baseline inspected 4 December 2026. No new runtime or release acceptance is implied.
+
+## Visual evidence
+
+Headless MCP server; no standalone application gallery. Existing branding is not runtime evidence. Do not publish mailbox or contact data.
+
+## Project workspace
+
+Track engineering work in GitHub Issues, follow the existing contribution and security requirements, and separate implementation, independent verification and owner approval. Preserve original attribution and historical documentation.
+
+## Original documentation and technical instructions
+
 # outlook-classic-mcp
 
 ![outlook-classic-mcp banner](src/public/outlook-classic-mcp-banner.png)
@@ -327,4 +346,5 @@ trusted publisher.
 ## License
 
 MIT
+
 
